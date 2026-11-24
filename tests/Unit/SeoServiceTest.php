@@ -89,4 +89,29 @@ final class SeoServiceTest extends TestCase
         $this->assertSame(95, mb_strlen($seo->sanitizeTitle(str_repeat('é', 300))));
         $this->assertSame(4900, mb_strlen($seo->sanitizeDescription(str_repeat('x', 6000))));
     }
+
+    public function test_sanitize_description_ne_coupe_jamais_une_url(): void
+    {
+        $seo = app(SeoService::class);
+        $url = 'https://www.dreamjob.ma/emploi/'.str_repeat('b', 200);
+        $description = str_repeat('a', 4850)."\nDétails : ".$url."\nFin";
+
+        $result = $seo->sanitizeDescription($description);
+
+        $this->assertLessThanOrEqual(4900, mb_strlen($result));
+        $this->assertStringNotContainsString('http', $result, 'une URL à cheval sur la limite est retirée entièrement');
+        $this->assertStringContainsString(str_repeat('a', 4850), $result);
+    }
+
+    public function test_sanitize_description_conserve_une_url_complete(): void
+    {
+        $seo = app(SeoService::class);
+        $url = 'https://www.dreamjob.ma/emploi/commerciaux-midis-group-casablanca/';
+        $description = str_repeat('a', 100)."\nDétails et candidature :\n".$url."\n".str_repeat('b', 5000);
+
+        $result = $seo->sanitizeDescription($description);
+
+        $this->assertLessThanOrEqual(4900, mb_strlen($result));
+        $this->assertStringContainsString($url, $result, 'le lien d\'annonce reste cliquable');
+    }
 }

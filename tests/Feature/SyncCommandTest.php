@@ -233,4 +233,43 @@ final class SyncCommandTest extends TestCase
         ));
         $this->assertNotSame([], $statusCalls, 'videos.update(status) doit être appelé pour corriger YouTube.');
     }
+
+    public function test_miniature_en_echec_est_reprise_automatiquement_sans_second_upload(): void
+    {
+        $this->artisan('l4:sync')->assertSuccessful(); // initialisation du curseur
+
+        $channel = $this->connectChannel('fr');
+
+        $upload = Upload::create([
+            'channel_id' => $channel->id,
+            'narration_job_id' => 557,
+            'language' => 'fr',
+            'title' => 'Miniature refusée',
+            'video_path_l3' => 'videos/v.mp4',
+            'thumbnail_path_l3' => 'thumbnails/t.jpg',
+            'status' => Upload::STATUS_PUBLISHED,
+            'youtube_video_id' => 'dejaEnLigne',
+            'thumbnail_status' => 'failed',
+            'meta' => [
+                'enrich_retry' => [
+                    'thumbnail' => [
+                        'attempts' => 1,
+                        'next_at' => now()->subMinute()->toIso8601String(),
+                        'last_code' => 'permission',
+                    ],
+                ],
+            ],
+        ]);
+
+        $this->artisan('l4:sync')->assertSuccessful();
+
+        $upload->refresh();
+
+        $this->assertSame('pending', $upload->thumbnail_status);
+        $this->assertSame(1, DB::table('l4_jobs')->count(), 'un seul job de reprise, pas de second upload');
+
+        // Un passage suivant ne redispatch PAS tant que le job est en file.
+        $this->artisan('l4:sync')->assertSuccessful();
+        $this->assertSame(1, DB::table('l4_jobs')->count());
+    }
 }

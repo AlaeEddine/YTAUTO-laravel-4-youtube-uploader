@@ -49,7 +49,7 @@ class SyncService
     public function sync(?callable $log = null, bool $dryRun = false): array
     {
         $stats = array_fill_keys(
-            ['discovered', 'created', 'skipped', 'dispatched', 'promoted', 'redispatched', 'resumed_after_pause', 'slots_reconciled', 'rechecked', 'crosslinked', 'social_created', 'social_polished'],
+            ['discovered', 'created', 'skipped', 'dispatched', 'promoted', 'redispatched', 'resumed_after_pause', 'slots_reconciled', 'enrich_retried', 'rechecked', 'crosslinked', 'social_created', 'social_polished'],
             0
         );
 
@@ -117,6 +117,12 @@ class SyncService
                 // seuls au passage suivant — sans intervention manuelle.
                 $stats['resumed_after_pause'] = $this->uploads->dispatchPendingAfterPause($log);
 
+                // Miniatures / sous-titres / playlist / commentaire : reprises
+                // automatiques des 403 « permissions » une fois la chaîne
+                // vérifiée et des erreurs transitoires. Aucun appel YouTube
+                // tant que la vidéo n'a pas déjà été uploadée ; aucun re-upload.
+                $stats['enrich_retried'] = $this->retryFailedEnrichments($log);
+
                 $crossLinked = $this->crossLinks->pass($log);
                 $stats['crosslinked'] = ($stats['crosslinked'] ?? 0) + $crossLinked;
 
@@ -134,6 +140,55 @@ class SyncService
         }
 
         return $stats;
+    }
+
+    /**
+     * Remet en `pending` les enrichissements dont le délai de reprise est
+     * échu, puis redispatch l'upload sur la file L4.
+     *
+     * `UploadPipeline::process()` recognised un youtube_video_id et se
+     * contente d'appeler enrich() : AUCUN second upload n'est possible.
+     * Le garde-fou `dispatchIfIdle()` évite deux jobs concurrents pour la
+     * même vidéo.
+     */
+    private function retryFailedEnrichments(?callable $log): int
+    {
+        $count = 0;
+
+        Upload::query()
+            ->whereNotNull('youtube_video_id')
+            ->where(function ($query): void {
+                $query->where('thumbnail_status', 'failed')
+                    ->orWhere('caption_status', 'failed')
+                    ->orWhere('playlist_status', 'failed')
+                    ->orWhere('comment_status', 'failed');
+            })
+            ->orderBy('id')
+            ->each(function (Upload $upload) use (&$count, $log): void {
+                $changed = false;
+
+                foreach (EnrichmentRetry::STEPS as $step) {
+                    $field = $step.'_status';
+
+                    if ($upload->{$field} === 'failed' && EnrichmentRetry::due($upload, $step)) {
+                        $upload->{$field} = 'pending';
+                        $changed = true;
+                        $log && $log("Upload #{$upload->id} : reprise automatique de {$step}.");
+                    }
+                }
+
+                if (! $changed) {
+                    return;
+                }
+
+                $upload->save();
+
+                if ($this->uploads->dispatchIfIdle($upload)) {
+                    $count++;
+                }
+            });
+
+        return $count;
     }
 
     /**

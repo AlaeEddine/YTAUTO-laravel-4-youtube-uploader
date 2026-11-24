@@ -129,12 +129,49 @@ class SeoService
         return trim(mb_substr($title, 0, 95));
     }
 
-    /** Description défensive : <= 4900 caractères. */
+    /**
+     * Description défensive : <= 4900 caractères, SANS jamais couper une
+     * URL. Une URL tronquée devient un texte non cliquable — exactement le
+     * défaut signalé sur les liens d'annonces.
+     *
+     * Si une URL chevauche la limite, on la retire entièrement plutôt que
+     * d'en garder un morceau ; sinon on recule sur un saut de ligne ou un
+     * espace proche de la limite pour ne pas casser un mot.
+     */
     public function sanitizeDescription(string $description): string
     {
         $description = trim($description);
+        $limit = 4900;
 
-        return mb_substr($description, 0, 4900);
+        if (mb_strlen($description) <= $limit) {
+            return $description;
+        }
+
+        $cut = $limit;
+
+        if (preg_match_all('~https?://\S+~iu', $description, $matches, PREG_OFFSET_CAPTURE)) {
+            foreach ($matches[0] as [$url, $byteOffset]) {
+                $start = mb_strlen(substr($description, 0, (int) $byteOffset));
+                $end = $start + mb_strlen((string) $url);
+
+                if ($start < $cut && $end > $cut) {
+                    $cut = $start;
+                }
+            }
+        }
+
+        $prefix = mb_substr($description, 0, $cut);
+        $boundary = (int) ($limit * 0.7);
+        $newline = mb_strrpos($prefix, "\n");
+        $space = mb_strrpos($prefix, ' ');
+
+        if ($newline !== false && $newline >= $boundary) {
+            $prefix = mb_substr($prefix, 0, $newline);
+        } elseif ($space !== false && $space >= $boundary) {
+            $prefix = mb_substr($prefix, 0, $space);
+        }
+
+        return rtrim($prefix);
     }
 
     /** @return string[] mots-dièses sans le « # » */

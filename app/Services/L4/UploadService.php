@@ -82,6 +82,21 @@ class UploadService
         return $count;
     }
 
+    /**
+     * Dispatch d'un upload déjà uploadé sur YouTube, uniquement s'il n'y a
+     * pas déjà un job pour lui (reprise d'enrichissement miniature/SRT).
+     */
+    public function dispatchIfIdle(Upload $upload): bool
+    {
+        if (in_array((int) $upload->id, $this->queuedUploadIds(), true)) {
+            return false;
+        }
+
+        $this->dispatch($upload);
+
+        return true;
+    }
+
     /** IDs des uploads déjà présents dans la file L4 (jobs actifs ou réservés). */
     private function queuedUploadIds(): array
     {

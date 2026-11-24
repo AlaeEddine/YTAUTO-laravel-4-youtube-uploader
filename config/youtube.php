@@ -183,8 +183,9 @@ return [
     'scheduling' => [
         'enabled' => env('L4_SCHEDULING_ENABLED', true),
         'max_days_ahead' => 30,
-        // Une seule vidéo publiée par chaîne et par jour.
-        'max_per_channel_per_day' => max(1, (int) env('L4_MAX_PER_CHANNEL_PER_DAY', 1)),
+        // Quatre vidéos publiées par chaîne et par jour (08:00, 12:30,
+        // 18:00 et 20:30 Casablanca). Le quota Google reste par projet.
+        'max_per_channel_per_day' => max(1, (int) env('L4_MAX_PER_CHANNEL_PER_DAY', 4)),
     ],
 
     /*

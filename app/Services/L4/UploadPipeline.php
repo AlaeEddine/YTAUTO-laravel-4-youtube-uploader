@@ -197,11 +197,15 @@ class UploadPipeline
                     $gateway ??= $this->gateways->for($channel);
                     $gateway->setThumbnail($upload->youtube_video_id, $check['path']);
                     $upload->thumbnail_status = 'done';
+                    EnrichmentRetry::clear($upload, 'thumbnail');
                     $this->quota->addUsage($channel->google_project, QuotaService::COST_THUMBNAIL);
                     $this->event($upload, 'thumbnail', durationMs: (int) ((microtime(true) - $startedAt) * 1000));
                 } catch (\Throwable $e) {
                     $upload->thumbnail_status = 'failed';
-                    $this->event($upload, 'thumbnail', error: $e, code: 'api_error');
+                    // Un 403 « permissions » est repassé automatiquement par
+                    // l4:sync dès que la chaîne est vérifiée côté YouTube.
+                    EnrichmentRetry::schedule($upload, 'thumbnail', $e);
+                    $this->event($upload, 'thumbnail', error: $e, code: EnrichmentRetry::eventCode($e));
                 }
             }
         }
@@ -224,11 +228,13 @@ class UploadPipeline
                     $name = $language === 'ar' ? 'العربية' : 'Français';
                     $gateway->insertCaption($upload->youtube_video_id, $check['path'], $language, $name);
                     $upload->caption_status = 'done';
+                    EnrichmentRetry::clear($upload, 'caption');
                     $this->quota->addUsage($channel->google_project, QuotaService::COST_CAPTION);
                     $this->event($upload, 'caption', durationMs: (int) ((microtime(true) - $startedAt) * 1000));
                 } catch (\Throwable $e) {
                     $upload->caption_status = 'failed';
-                    $this->event($upload, 'caption', error: $e, code: 'api_error');
+                    EnrichmentRetry::schedule($upload, 'caption', $e);
+                    $this->event($upload, 'caption', error: $e, code: EnrichmentRetry::eventCode($e));
                 }
             }
         }
@@ -247,11 +253,13 @@ class UploadPipeline
                     $gateway ??= $this->gateways->for($channel);
                     $gateway->addPlaylistItem($playlistId, $upload->youtube_video_id);
                     $upload->playlist_status = 'done';
+                    EnrichmentRetry::clear($upload, 'playlist');
                     $this->quota->addUsage($channel->google_project, QuotaService::COST_PLAYLIST);
                     $this->event($upload, 'playlist', durationMs: (int) ((microtime(true) - $startedAt) * 1000));
                 } catch (\Throwable $e) {
                     $upload->playlist_status = 'failed';
-                    $this->event($upload, 'playlist', error: $e, code: 'api_error');
+                    EnrichmentRetry::schedule($upload, 'playlist', $e);
+                    $this->event($upload, 'playlist', error: $e, code: EnrichmentRetry::eventCode($e));
                 }
             }
         }
@@ -264,11 +272,13 @@ class UploadPipeline
                 $gateway ??= $this->gateways->for($channel);
                 $gateway->postComment($upload->youtube_video_id, $this->comments->compose($upload));
                 $upload->comment_status = 'done';
+                EnrichmentRetry::clear($upload, 'comment');
                 $this->quota->addUsage($channel->google_project, QuotaService::COST_COMMENT);
                 $this->event($upload, 'comment', durationMs: (int) ((microtime(true) - $startedAt) * 1000));
             } catch (\Throwable $e) {
                 $upload->comment_status = 'failed';
-                $this->event($upload, 'comment', error: $e, code: 'api_error');
+                EnrichmentRetry::schedule($upload, 'comment', $e);
+                $this->event($upload, 'comment', error: $e, code: EnrichmentRetry::eventCode($e));
             }
         }
 

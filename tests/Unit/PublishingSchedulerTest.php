@@ -165,20 +165,20 @@ final class PublishingSchedulerTest extends TestCase
         $this->assertSame('2026-11-18 17:00:00', $slot?->format('Y-m-d H:i:s'));
     }
 
-    public function test_creneaux_par_defaut_quatre_fois_par_jour_et_par_chaine(): void
+    public function test_creneaux_par_defaut_deux_fois_par_jour_et_par_chaine(): void
     {
-        $expected = ['08:00:00', '12:30:00', '18:00:00', '20:30:00'];
+        $expected = ['08:00:00', '20:30:00'];
 
         foreach (['fr', 'ar'] as $code) {
             $channelId = $this->channel($code)->id;
 
-            $this->assertSame(28, UploadSlot::query()->where('channel_id', $channelId)->count());
+            $this->assertSame(14, UploadSlot::query()->where('channel_id', $channelId)->count());
             $this->assertSame(
                 $expected,
                 UploadSlot::query()->where('channel_id', $channelId)
                     ->distinct()->orderBy('time_of_day')->pluck('time_of_day')->all()
             );
-            $this->assertSame(28, UploadSlot::query()->where('channel_id', $channelId)->where('is_active', true)->count());
+            $this->assertSame(14, UploadSlot::query()->where('channel_id', $channelId)->where('is_active', true)->count());
             $this->assertSame(
                 ['Africa/Casablanca'],
                 UploadSlot::query()->where('channel_id', $channelId)
@@ -186,19 +186,19 @@ final class PublishingSchedulerTest extends TestCase
             );
         }
 
-        $this->assertSame(4, (int) config('youtube.scheduling.max_per_channel_per_day'));
+        $this->assertSame(2, (int) config('youtube.scheduling.max_per_channel_per_day'));
     }
 
-    public function test_quatre_uploads_le_meme_jour_le_cinquieme_part_au_jour_suivant(): void
+    public function test_deux_uploads_le_meme_jour_le_troisieme_part_au_jour_suivant(): void
     {
         $channel = $this->channel();
 
         $slot = app(PublishingScheduler::class)->nextSlot($channel);
 
-        // 10:00 Casablanca : 08:00 est passé, 12:30 est libre.
-        $this->assertSame('2026-11-18 11:30:00', $slot?->format('Y-m-d H:i:s'));
+        // 10:00 Casablanca : 08:00 est passé, 20:30 est libre (19:30 UTC).
+        $this->assertSame('2026-11-18 19:30:00', $slot?->format('Y-m-d H:i:s'));
 
-        for ($i = 0; $i < 4; $i++) {
+        foreach (['08:00', '20:30'] as $i => $time) {
             Upload::create([
                 'channel_id' => $channel->id,
                 'narration_job_id' => 800 + $i,
@@ -206,7 +206,7 @@ final class PublishingSchedulerTest extends TestCase
                 'title' => 'V'.$i,
                 'video_path_l3' => 'videos/v.mp4',
                 'status' => Upload::STATUS_SCHEDULED,
-                'publish_at' => Carbon::parse('2026-11-18 '.['08:00', '12:30', '18:00', '20:30'][$i], 'Africa/Casablanca')->utc(),
+                'publish_at' => Carbon::parse('2026-11-18 '.$time, 'Africa/Casablanca')->utc(),
             ]);
         }
 
@@ -220,17 +220,17 @@ final class PublishingSchedulerTest extends TestCase
     {
         $channel = $this->channel();
 
-        // Il est 10:00 : 08:00 est échu, le prochain est 12:30 (11:30 UTC).
+        // Il est 10:00 : 08:00 est échu, le prochain est 20:30 (19:30 UTC).
         $slot = app(PublishingScheduler::class)->nextSlot($channel);
 
-        $this->assertSame('2026-11-18 11:30:00', $slot?->format('Y-m-d H:i:s'));
+        $this->assertSame('2026-11-18 19:30:00', $slot?->format('Y-m-d H:i:s'));
     }
 
     public function test_exclude_upload_id_ne_se_compte_pas_lui_meme(): void
     {
         $channel = $this->channel();
 
-        $times = ['08:00', '12:30', '18:00', '20:30'];
+        $times = ['08:00', '20:30'];
 
         foreach ($times as $i => $time) {
             Upload::create([
@@ -246,18 +246,18 @@ final class PublishingSchedulerTest extends TestCase
 
         $scheduler = app(PublishingScheduler::class);
 
-        // Jour complet : le 5e part le lendemain à 08:00 (07:00 UTC).
+        // Jour complet : le 3e part le lendemain à 08:00 (07:00 UTC).
         $this->assertSame(
             '2026-11-19 07:00:00',
             $scheduler->nextSlot($channel)?->format('Y-m-d H:i:s')
         );
 
-        // L'upload exclu est celui de 12:30 : le jour n'est plus complet et
-        // le prochain créneau redevient 12:30 (11:30 UTC), pas le lendemain.
+        // L'upload exclu est celui de 20:30 : le jour n'est plus complet et
+        // le prochain créneau redevient 20:30 (19:30 UTC), pas le lendemain.
         $excluded = Upload::query()->where('narration_job_id', 701)->firstOrFail();
 
         $this->assertSame(
-            '2026-11-18 11:30:00', // 12:30 Casablanca
+            '2026-11-18 19:30:00', // 20:30 Casablanca
             $scheduler->nextSlot($channel, null, (int) $excluded->id)?->format('Y-m-d H:i:s')
         );
     }

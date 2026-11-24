@@ -3,12 +3,15 @@
 namespace App\Http\Controllers;
 
 use App\Models\Channel;
+use App\Models\Upload;
+use App\Services\L4\EnrichmentRetry;
 use App\Services\L4\Google\ChannelIdentity;
 use App\Services\L4\Google\ClientFactory;
 use App\Services\L4\Support\SecretScrubber;
 use App\Services\L4\UploadService;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Str;
 
@@ -162,7 +165,27 @@ class OAuthController extends Controller
 
         $dispatched = $uploads->dispatchPendingForChannel($channel);
 
-        $status = "Chaîne {$channel->code} connectée à YouTube ({$identityData['handle']} — {$identityData['title']}) — {$dispatched} upload(s) en attente relancé(s).";
+        // Une reconnexion réussie est le signal que le compte est de nouveau
+        // autorisé : on avance immédiatement les enrichissements en échec
+        // (miniatures refusées tant que la chaîne n'était pas vérifiée, etc.).
+        // Le moteur les redispatchera sans ré-uploader la vidéo.
+        $retried = 0;
+
+        foreach (Upload::query()->where('channel_id', $channel->id)->get() as $upload) {
+            foreach (EnrichmentRetry::STEPS as $step) {
+                $field = $step.'_status';
+
+                if ($upload->{$field} === 'failed') {
+                    $marker = $channel->last_token_refresh_at !== null
+                        ? Carbon::parse($channel->last_token_refresh_at)->toIso8601String()
+                        : null;
+                    EnrichmentRetry::retryNow($upload, $step, $marker);
+                    $retried++;
+                }
+            }
+        }
+
+        $status = "Chaîne {$channel->code} connectée à YouTube ({$identityData['handle']} — {$identityData['title']}) — {$dispatched} upload(s) en attente relancé(s), {$retried} enrichissement(s) repris immédiatement.";
 
         if (! $gotRefreshToken) {
             $status .= ' Attention : Google n\'a pas renvoyé de refresh token (un refresh token a déjà été émis pour ce compte). Si nécessaire, révoquez l\'accès sur https://myaccount.google.com/permissions puis relancez php artisan l4:auth '.$channel->code.'.';

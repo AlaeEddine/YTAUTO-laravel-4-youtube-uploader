@@ -7,6 +7,7 @@ use App\Models\Upload;
 use App\Models\UploadEvent;
 use App\Services\L4\Google\YoutubeGatewayFactory;
 use App\Services\L4\Social\SocialPublishingService;
+use Illuminate\Support\Carbon;
 
 /**
  * Synchronisation L3 -> L4 (source de vérité : L3 en direct, en SQL).
@@ -170,11 +171,30 @@ class SyncService
                 foreach (EnrichmentRetry::STEPS as $step) {
                     $field = $step.'_status';
 
-                    if ($upload->{$field} === 'failed' && EnrichmentRetry::due($upload, $step)) {
-                        $upload->{$field} = 'pending';
-                        $changed = true;
-                        $log && $log("Upload #{$upload->id} : reprise automatique de {$step}.");
+                    if ($upload->{$field} !== 'failed') {
+                        continue;
                     }
+
+                    $renewedAt = null;
+                    $byTime = EnrichmentRetry::due($upload, $step);
+                    $byRenewal = $this->tokenRenewedAfterFailure($upload, $step, $renewedAt);
+
+                    if (! $byTime && ! $byRenewal) {
+                        continue;
+                    }
+
+                    if ($byRenewal) {
+                        // Marqueur anti-boucle : une seule reprise immédiate
+                        // par reconnexion OAuth, même si le sync repasse.
+                        $meta = $upload->meta ?? [];
+                        $meta['enrich_retry'][$step]['next_at'] = Carbon::now()->toIso8601String();
+                        $meta['enrich_retry'][$step]['renewed_at'] = $renewedAt;
+                        $upload->meta = $meta;
+                    }
+
+                    $upload->{$field} = 'pending';
+                    $changed = true;
+                    $log && $log("Upload #{$upload->id} : reprise automatique de {$step}.");
                 }
 
                 if (! $changed) {
@@ -189,6 +209,43 @@ class SyncService
             });
 
         return $count;
+    }
+
+    /**
+     * Un échec de miniature/sous-titre datant d'avant une reconnexion OAuth
+     * doit être rejoué tout de suite : le compte vient d'être ré-autorisé,
+     * attendre l'heure de backoff précédente n'a aucun sens. La condition
+     * redevient fausse dès que `next_at` est avancé, donc une seule reprise
+     * immédiate par reconnexion.
+     */
+    private function tokenRenewedAfterFailure(Upload $upload, string $step, ?string &$renewedAt): bool
+    {
+        $retry = $upload->meta['enrich_retry'][$step] ?? null;
+
+        if (! is_array($retry) || empty($retry['next_at'])) {
+            return false;
+        }
+
+        $channel = $upload->channel;
+
+        if ($channel === null || $channel->last_token_refresh_at === null) {
+            return false;
+        }
+
+        try {
+            $renewedAt = Carbon::parse($channel->last_token_refresh_at)->toIso8601String();
+
+            if (($retry['renewed_at'] ?? null) === $renewedAt) {
+                return false; // déjà rejoué après cette reconnexion
+            }
+
+            $wait = ($retry['last_code'] ?? '') === 'permission' ? 60 : 5;
+            $failedAt = Carbon::parse((string) $retry['next_at'])->subMinutes($wait);
+
+            return Carbon::parse($renewedAt)->greaterThanOrEqualTo($failedAt);
+        } catch (\Throwable) {
+            return false;
+        }
     }
 
     /**

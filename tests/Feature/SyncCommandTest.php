@@ -272,4 +272,49 @@ final class SyncCommandTest extends TestCase
         $this->artisan('l4:sync')->assertSuccessful();
         $this->assertSame(1, DB::table('l4_jobs')->count());
     }
+
+    public function test_reconnexion_oauth_rejoue_immediatement_sans_boucler(): void
+    {
+        $this->artisan('l4:sync')->assertSuccessful(); // initialisation du curseur
+
+        $channel = $this->connectChannel('fr');
+        $channel->last_token_refresh_at = now();
+        $channel->save();
+
+        $upload = Upload::create([
+            'channel_id' => $channel->id,
+            'narration_job_id' => 558,
+            'language' => 'fr',
+            'title' => 'Miniature après reconnexion',
+            'video_path_l3' => 'videos/v2.mp4',
+            'thumbnail_path_l3' => 'thumbnails/t2.jpg',
+            'status' => Upload::STATUS_PUBLISHED,
+            'youtube_video_id' => 'dejaEnLigne2',
+            'thumbnail_status' => 'failed',
+            'meta' => [
+                'enrich_retry' => [
+                    'thumbnail' => [
+                        'attempts' => 1,
+                        'next_at' => now()->addHour()->toIso8601String(),
+                        'last_code' => 'permission',
+                    ],
+                ],
+            ],
+        ]);
+
+        $this->artisan('l4:sync')->assertSuccessful();
+
+        $upload->refresh();
+        $this->assertSame('pending', $upload->thumbnail_status, 'backoff court-circuité après reconnexion');
+        $this->assertArrayHasKey('renewed_at', $upload->meta['enrich_retry']['thumbnail']);
+        $this->assertSame(1, DB::table('l4_jobs')->count());
+
+        // Un 2e échec après cette reconnexion retombe sur le backoff normal :
+        // le marqueur empêche une boucle de reprise à chaque sync.
+        $upload->thumbnail_status = 'failed';
+        $upload->save();
+
+        $this->artisan('l4:sync')->assertSuccessful();
+        $this->assertSame(1, DB::table('l4_jobs')->count(), 'aucune boucle de reprise');
+    }
 }

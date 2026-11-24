@@ -125,6 +125,38 @@ final class EnrichmentRetry
         $upload->meta = $meta;
     }
 
+    /**
+     * Reconnexion OAuth réussie : on avance la reprise à maintenant pour
+     * cette étape, sans toucher aux tentatives déjà effectuées. C'est le
+     * moteur qui réessaie tout seul dès que le compte est de nouveau
+     * autorisé — aucun opérateur ne doit relancer une miniature à la main.
+     */
+    public static function retryNow(Upload $upload, string $step, ?string $marker = null): void
+    {
+        if (! in_array($step, self::STEPS, true)) {
+            return;
+        }
+
+        $meta = $upload->meta ?? [];
+        $retries = is_array($meta['enrich_retry'] ?? null) ? $meta['enrich_retry'] : [];
+        $state = is_array($retries[$step] ?? null) ? $retries[$step] : null;
+
+        if ($state === null || (int) ($state['attempts'] ?? 0) >= self::MAX_ATTEMPTS) {
+            return;
+        }
+
+        $state['next_at'] = Carbon::now()->toIso8601String();
+
+        if ($marker !== null) {
+            $state['renewed_at'] = $marker;
+        }
+
+        $retries[$step] = $state;
+        $meta['enrich_retry'] = $retries;
+        $upload->meta = $meta;
+        $upload->save();
+    }
+
     /** Succès : on efface l'historique de reprise de cette étape. */
     public static function clear(Upload $upload, string $step): void
     {

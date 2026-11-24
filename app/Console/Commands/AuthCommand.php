@@ -2,9 +2,11 @@
 
 namespace App\Console\Commands;
 
+use App\Http\Controllers\OAuthController;
 use App\Models\Channel;
 use App\Services\L4\Google\ClientFactory;
 use Illuminate\Console\Command;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Str;
 
@@ -21,7 +23,8 @@ use Illuminate\Support\Str;
  */
 class AuthCommand extends Command
 {
-    protected $signature = 'l4:auth {channel : Code de la chaîne : fr|ar}';
+    protected $signature = 'l4:auth {channel : Code de la chaîne : fr|ar}
+                            {--callback= : URL de retour Google copiée depuis la barre d\'adresse (quand le serveur local n\'était pas lancé)}';
 
     protected $description = 'Connecter une chaîne YouTube à son projet Google Cloud (OAuth)';
 
@@ -36,6 +39,19 @@ class AuthCommand extends Command
         }
 
         $channel = Channel::query()->where('code', $code)->firstOrFail();
+
+        // Le retour OAuth peut être traité SANS serveur local : Google a
+        // renvoyé le navigateur sur http://127.0.0.1:8000/, mais si
+        // start-oauth-local.bat n'était pas ouvert, le navigateur affiche
+        // « site inaccessible ». L'opérateur copie alors cette URL et la
+        // passe ici : on réutilise EXACTEMENT le contrôleur HTTP (mêmes
+        // contrôles de state, d'identité et de quota), aucun token n'est
+        // écrit à la main.
+        $callback = trim((string) $this->option('callback'));
+
+        if ($callback !== '') {
+            return $this->handleCallback($callback, $code);
+        }
 
         try {
             $client = $clients->create($channel);
@@ -95,6 +111,61 @@ class AuthCommand extends Command
             'le refresh token expirera dans 7 jours : passez l\'écran en PRODUCTION '.
             '(Google Cloud Console > API & Services > OAuth consent screen > Publish app).'
         );
+
+        return self::SUCCESS;
+    }
+
+    /**
+     * Traite l'URL de retour OAuth depuis la ligne de commande.
+     *
+     * Le contrôleur HTTP reste l'unique source de vérité : l'échange du
+     * code, la vérification du state, le contrôle du handle YouTube et
+     * l'enregistrement chiffré des tokens se font exactement comme dans le
+     * navigateur. On ne fait que reconstruire la Request, puis on lit le
+     * message flash pour l'afficher dans le terminal.
+     */
+    private function handleCallback(string $url, string $channelCode): int
+    {
+        $parts = parse_url($url);
+
+        if ($parts === false || empty($parts['query'])) {
+            $this->components->error('URL de retour invalide (aucun paramètre code/state).');
+
+            return self::FAILURE;
+        }
+
+        parse_str((string) $parts['query'], $query);
+        $stateCode = explode('|', (string) ($query['state'] ?? ''), 2)[0];
+
+        if ($stateCode !== $channelCode) {
+            $this->components->error(sprintf(
+                'Cette URL concerne la chaîne « %s », pas « %s ». Relancez l\'autorisation pour la bonne chaîne.',
+                $stateCode !== '' ? $stateCode : 'inconnue',
+                $channelCode
+            ));
+
+            return self::FAILURE;
+        }
+
+        $request = Request::create($url, 'GET');
+        $session = app('session.store');
+        $session->start();
+        $request->setLaravelSession($session);
+
+        app()->call([app(OAuthController::class), 'callback'], ['request' => $request]);
+
+        $error = $session->get('error');
+        $status = $session->get('status');
+
+        if (is_string($error) && $error !== '') {
+            $this->components->error($error);
+
+            return self::FAILURE;
+        }
+
+        $this->components->info(is_string($status) && $status !== ''
+            ? $status
+            : "Chaîne {$channelCode} connectée.");
 
         return self::SUCCESS;
     }

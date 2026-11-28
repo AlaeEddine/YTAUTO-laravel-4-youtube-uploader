@@ -18,6 +18,7 @@ class SelectOffersCommand extends Command
     protected $signature = 'l4:select
         {--date= : Jour à sélectionner (Y-m-d, défaut : aujourd\'hui à Casablanca)}
         {--channel= : Limiter à une chaîne (fr|ar)}
+        {--slot= : Limiter à un slot (1=08:00, 2=20:00)}
         {--force : Remplacer la sélection du jour}
         {--dry-run : Afficher le classement sans rien enregistrer}
         {--top=10 : Nombre de candidats affichés en simulation}';
@@ -39,10 +40,15 @@ class SelectOffersCommand extends Command
         }
 
         $channel = $this->option('channel') ? strtolower((string) $this->option('channel')) : null;
+        $slot = $this->option('slot') !== null ? (int) $this->option('slot') : null;
 
         if ($channel !== null && ! in_array($channel, ['fr', 'ar'], true)) {
             $this->components->error('Option --channel invalide : fr|ar');
 
+            return self::FAILURE;
+        }
+        if ($slot !== null && $slot < 1) {
+            $this->components->error('Option --slot invalide : entier >= 1');
             return self::FAILURE;
         }
 
@@ -87,7 +93,7 @@ class SelectOffersCommand extends Command
             return self::SUCCESS;
         }
 
-        $result = $selector->selectFor($date, (bool) $this->option('force'), $channel);
+        $result = $selector->selectFor($date, (bool) $this->option('force'), $channel, $slot);
 
         if ($result['skipped'] !== null) {
             $this->components->warn($result['skipped']);
@@ -101,11 +107,12 @@ class SelectOffersCommand extends Command
 
         $this->newLine();
         $this->table(
-            ['Chaîne', 'Score', 'Offre', 'Société', 'Ville', 'Contrat'],
+            ['Slot','Chaîne','Score','Offre','Société','Ville','Contrat'],
             $result['selections']->map(function ($selection): array {
                 $meta = (array) ($selection->breakdown ?? []);
 
                 return [
+                    (string) ($selection->slot ?? 1),
                     strtoupper($selection->channel_code),
                     number_format((float) $selection->score, 2, ',', ' '),
                     mb_strimwidth((string) ($meta['offer_title'] ?? '#'.$selection->offer_id), 0, 62, '…'),

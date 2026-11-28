@@ -28,40 +28,56 @@ class OfferSelector
     /**
      * @return array{created: int, skipped: ?string, selections: Collection<int, DailySelection>, candidates: int, relaxed: ?string}
      */
-    public function selectFor(Carbon $date, bool $force = false, ?string $onlyChannel = null): array
+    public function selectFor(Carbon $date, bool $force = false, ?string $onlyChannel = null, ?int $onlySlot = null): array
     {
         $date = $this->day($date);
+        $slots = $this->targetSlots($date, $onlySlot);
 
         $existing = DailySelection::query()
             ->forDate($date)
             ->active()
+            ->when($onlyChannel !== null, fn ($q) => $q->where('channel_code', $onlyChannel))
+            ->when($onlySlot !== null, fn ($q) => $q->where('slot', $onlySlot))
+            ->orderBy('slot')
             ->orderBy('channel_code')
             ->get();
 
-        if ($existing->isNotEmpty() && ! $force) {
+        $needed = $this->neededSelectionKeys($slots, $onlyChannel);
+        $existingKeys = $existing->map(fn (DailySelection $s) => $s->slot.':'.$s->channel_code)->unique()->values()->all();
+        $missing = array_values(array_diff($needed, $existingKeys));
+
+        if ($missing === [] && ! $force) {
             return [
                 'created' => 0,
-                'skipped' => 'Sélection déjà faite pour le '.$date->format('d/m/Y').'.',
+                'skipped' => 'Sélection déjà complète pour le '.$date->format('d/m/Y').($onlySlot ? " (slot {$onlySlot})" : '').'.',
                 'selections' => $existing,
                 'candidates' => 0,
                 'relaxed' => null,
             ];
         }
 
-        if ($existing->isNotEmpty() && $force && $this->hasAdvancedRunsFor($date, $existing->pluck('offer_id')->all())) {
+        $replaceQuery = DailySelection::query()
+            ->forDate($date)
+            ->active()
+            ->when($onlyChannel !== null, fn ($q) => $q->where('channel_code', $onlyChannel))
+            ->when($onlySlot !== null, fn ($q) => $q->where('slot', $onlySlot));
+
+        $toReplace = $force ? $replaceQuery->get() : $replaceQuery->whereIn('slot', collect($missing)->map(fn ($k) => (int) explode(':', $k)[0])->all())->get();
+
+        if ($toReplace->isNotEmpty() && $this->hasAdvancedRunsFor($date, $toReplace->pluck('offer_id')->all())) {
             return [
                 'created' => 0,
-                'skipped' => 'Impossible de remplacer la sélection : L2 a déjà dépassé l\'étape du script pour cette offre aujourd\'hui.',
+                'skipped' => 'Impossible de remplacer la sélection : L2 a déjà dépassé l\'étape du script pour une offre sélectionnée.',
                 'selections' => $existing,
                 'candidates' => 0,
                 'relaxed' => null,
             ];
         }
 
-        if ($existing->isNotEmpty()) {
-            DailySelection::query()->forDate($date)->active()->update([
+        if ($toReplace->isNotEmpty()) {
+            DailySelection::query()->whereIn('id', $toReplace->pluck('id'))->update([
                 'status' => DailySelection::STATUS_CANCELLED,
-                'reason' => 'Remplacée par l4:select --force',
+                'reason' => $force ? 'Remplacée par l4:select --force' : 'Remplacée pour compléter les slots du jour',
                 'updated_at' => now(),
             ]);
         }
@@ -81,73 +97,132 @@ class OfferSelector
 
         $scorer = $this->scorer ?? new OfferScorer($this->learningModel());
         $candidates = $this->rank($candidates, $scorer, $date);
-        $today = $date;
-        $channels = Channel::query()->where('is_active', true)->orderBy('code')->get();
 
+        $channels = Channel::query()->where('is_active', true)->orderBy('code')->get();
         if ($onlyChannel !== null) {
             $channels = $channels->where('code', $onlyChannel)->values();
         }
 
         $shared = (bool) config('selection.shared_across_channels', true);
-        $sharedOffer = null;
         $created = 0;
         $chosenToday = [];
 
-        foreach ($channels as $channel) {
-            $offer = null;
+        foreach ($slots as $slot) {
+            $slotNumber = (int) $slot['slot'];
+            $sharedOffer = null;
 
-            if ($shared && $sharedOffer !== null) {
-                $offer = $sharedOffer;
-            } elseif ($shared) {
-                $offer = $candidates[0];
-                $sharedOffer = $offer;
-            } else {
-                foreach ($candidates as $candidate) {
-                    if (! in_array((string) $candidate['id'], $chosenToday, true)) {
-                        $offer = $candidate;
-                        break;
+            foreach ($channels as $channel) {
+                $already = DailySelection::query()->forDate($date)->active()->where('channel_code', $channel->code)->where('slot', $slotNumber)->exists();
+                if ($already && ! $force) {
+                    continue;
+                }
+
+                $offer = null;
+                if ($shared && $sharedOffer !== null) {
+                    $offer = $sharedOffer;
+                } else {
+                    foreach ($candidates as $candidate) {
+                        $id = (string) $candidate['id'];
+                        if (! in_array($id, $chosenToday, true)) {
+                            $offer = $candidate;
+                            break;
+                        }
+                    }
+                    if ($shared) {
+                        $sharedOffer = $offer;
                     }
                 }
-            }
 
-            if ($offer === null) {
-                continue;
-            }
+                if ($offer === null) {
+                    continue;
+                }
 
-            $chosenToday[] = (string) $offer['id'];
+                $chosenToday[] = (string) $offer['id'];
 
-            DailySelection::query()->updateOrCreate(
-                [
-                    'selection_date' => $today->toDateString(),
-                    'channel_code' => $channel->code,
-                ],
-                [
-                    'offer_id' => (int) $offer['id'],
-                    'offer_table' => (string) config('selection.offer_table', 'job_offers_published'),
-                    'score' => $offer['_score'],
-                    'breakdown' => $offer['_breakdown'] + [
-                        'offer_title' => $offer['title'],
-                        'offer_company' => $offer['company'],
-                        'offer_location' => $offer['location'],
-                        'offer_contract' => $offer['contract_type'],
+                DailySelection::query()->updateOrCreate(
+                    [
+                        'selection_date' => $date->toDateString(),
+                        'channel_code' => $channel->code,
+                        'slot' => $slotNumber,
                     ],
-                    'status' => DailySelection::STATUS_SELECTED,
-                    'reason' => $relaxed,
-                ]
-            );
+                    [
+                        'offer_id' => (int) $offer['id'],
+                        'offer_table' => (string) config('selection.offer_table', 'job_offers_published'),
+                        'score' => $offer['_score'],
+                        'breakdown' => $offer['_breakdown'] + [
+                            'offer_title' => $offer['title'],
+                            'offer_company' => $offer['company'],
+                            'offer_location' => $offer['location'],
+                            'offer_contract' => $offer['contract_type'],
+                            'slot' => $slotNumber,
+                            'slot_time' => $slot['time'],
+                        ],
+                        'status' => DailySelection::STATUS_SELECTED,
+                        'reason' => $relaxed,
+                    ]
+                );
 
-            $created++;
+                $created++;
+            }
         }
 
         return [
             'created' => $created,
             'skipped' => null,
-            'selections' => DailySelection::query()->forDate($date)->active()->orderBy('channel_code')->get(),
+            'selections' => DailySelection::query()->forDate($date)->active()->orderBy('slot')->orderBy('channel_code')->get(),
             'candidates' => count($candidates),
             'relaxed' => $relaxed,
         ];
     }
 
+    /**
+     * @return array<int, array{slot:int,time:string}>
+     */
+    private function targetSlots(Carbon $date, ?int $onlySlot = null): array
+    {
+        $timezone = (string) config('selection.timezone', 'Africa/Casablanca');
+        $day = $date->copy()->timezone($timezone);
+        $slots = DB::table('l4_upload_slots')
+            ->where('is_active', 1)
+            ->where('weekday', $day->dayOfWeek)
+            ->orderBy('time_of_day')
+            ->pluck('time_of_day')
+            ->map(fn ($t) => substr((string) $t, 0, 5))
+            ->unique()
+            ->values();
+
+        if ($slots->isEmpty()) {
+            $slots = collect(['08:00', '20:00']);
+        }
+
+        $result = [];
+        foreach ($slots as $index => $time) {
+            $slot = $index + 1;
+            if ($onlySlot !== null && $slot !== $onlySlot) {
+                continue;
+            }
+            $result[] = ['slot' => $slot, 'time' => $time];
+        }
+
+        return $result;
+    }
+
+    /** @return array<int, string> */
+    private function neededSelectionKeys(array $slots, ?string $onlyChannel): array
+    {
+        $channels = Channel::query()->where('is_active', true)->orderBy('code')->pluck('code')->all();
+        if ($onlyChannel !== null) {
+            $channels = [$onlyChannel];
+        }
+        $keys = [];
+        foreach ($slots as $slot) {
+            foreach ($channels as $channel) {
+                $keys[] = $slot['slot'].':'.$channel;
+            }
+        }
+
+        return $keys;
+    }
     /**
      * Top des candidats pour un jour (mode diagnostic / dry-run).
      *

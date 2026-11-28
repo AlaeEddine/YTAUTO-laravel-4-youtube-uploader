@@ -22,12 +22,13 @@ class DailySelection extends Model
     protected $table = 'l4_daily_selections';
 
     protected $fillable = [
-        'selection_date', 'channel_code', 'offer_id', 'offer_table',
+        'selection_date', 'channel_code', 'slot', 'offer_id', 'offer_table',
         'score', 'breakdown', 'status', 'reason',
     ];
 
     protected $casts = [
         'selection_date' => 'date',
+        'slot' => 'integer',
         'score' => 'float',
         'breakdown' => 'array',
     ];

@@ -74,6 +74,10 @@ class PublishingScheduler
                     continue;
                 }
 
+                if ($this->slotTaken($channel, $candidate, $excludeUploadId)) {
+                    continue;
+                }
+
                 return $candidate->copy()->timezone('UTC');
             }
         }
@@ -96,19 +100,22 @@ class PublishingScheduler
         $count = Upload::query()
             ->where('channel_id', $channel->id)
             ->when($excludeUploadId !== null, fn ($q) => $q->where('id', '!=', $excludeUploadId))
-            ->whereIn('status', [Upload::STATUS_SCHEDULED, Upload::STATUS_PUBLISHED])
-            // Une publication immédiate n'a pas de publish_at : sans le
-            // published_at, elle échappait au comptage et autorisait une
-            // deuxième vidéo le même jour. Les deux dates sont considérées.
-            // Bornes [start, end) : whereBetween inclusif comptait une
-            // publication à 00:00:00 du lendemain dans DEUX jours.
+            ->whereIn('status', [
+                Upload::STATUS_PENDING,
+                Upload::STATUS_UPLOADING,
+                Upload::STATUS_PROCESSING,
+                Upload::STATUS_SCHEDULED,
+                Upload::STATUS_PUBLISHED,
+            ])
             ->where(function ($query) use ($utcStart, $utcEnd): void {
-                $query->where('publish_at', '>=', $utcStart)
-                    ->where('publish_at', '<', $utcEnd)
-                    ->orWhere(function ($q) use ($utcStart, $utcEnd): void {
-                        $q->where('published_at', '>=', $utcStart)
-                            ->where('published_at', '<', $utcEnd);
-                    });
+                $query->where(function ($q) use ($utcStart, $utcEnd): void {
+                    $q->where('publish_at', '>=', $utcStart)
+                        ->where('publish_at', '<', $utcEnd);
+                })->orWhere(function ($q) use ($utcStart, $utcEnd): void {
+                    $q->whereNull('publish_at')
+                        ->where('published_at', '>=', $utcStart)
+                        ->where('published_at', '<', $utcEnd);
+                });
             })
             ->count();
 
@@ -116,15 +123,32 @@ class PublishingScheduler
             return true;
         }
 
-        // Jour courant : vérifier aussi le quota réellement restant.
-        if ($dayStart->isSameDay($after->copy()->timezone($day->getTimezone()))) {
-            [$ok] = $this->quota->canUpload($channel->google_project);
-
-            if (! $ok) {
-                return true;
-            }
-        }
-
         return false;
+    }
+    /**
+     * Un créneau précis est déjà occupé par un upload actif.
+     */
+    private function slotTaken(Channel $channel, Carbon $candidate, ?int $excludeUploadId = null): bool
+    {
+        $utc = $candidate->copy()->timezone('UTC')->toDateTimeString();
+
+        return Upload::query()
+            ->where('channel_id', $channel->id)
+            ->when($excludeUploadId !== null, fn ($q) => $q->where('id', '!=', $excludeUploadId))
+            ->whereIn('status', [
+                Upload::STATUS_PENDING,
+                Upload::STATUS_UPLOADING,
+                Upload::STATUS_PROCESSING,
+                Upload::STATUS_SCHEDULED,
+                Upload::STATUS_PUBLISHED,
+            ])
+            ->where(function ($q) use ($utc): void {
+                $q->where('publish_at', $utc)
+                    ->orWhere(function ($q2) use ($utc): void {
+                        $q2->whereNull('publish_at')
+                            ->where('published_at', $utc);
+                    });
+            })
+            ->exists();
     }
 }

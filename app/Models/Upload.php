@@ -95,6 +95,18 @@ class Upload extends Model
         return in_array($this->status, [self::STATUS_PUBLISHED, self::STATUS_SCHEDULED], true);
     }
 
+    /** Vrai si un enrichissement non bloquant reste à tenter après l'upload. */
+    public function hasPendingEnrichment(): bool
+    {
+        foreach (['thumbnail_status', 'caption_status', 'playlist_status', 'comment_status'] as $field) {
+            if (in_array((string) ($this->{$field} ?? ''), ['pending', 'failed'], true)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /** URL de visionnage YouTube (youtube_url en base, sinon reconstruction). */
     public function youtubeWatchUrl(): ?string
     {

@@ -128,6 +128,31 @@ return [
 
     /*
     |----------------------------------------------------------------------
+    | Contrôle d'exploitabilité des artefacts MP4 reçus de L3
+    |----------------------------------------------------------------------
+    | L4 ne génère pas de vidéo : il refuse un MP4 inexploitable avant tout
+    | appel YouTube. L'analyse structurelle est toujours exécutée ; FFprobe,
+    | lorsqu'il est disponible, ajoute une validation de décodabilité.
+    | Un FFprobe exigé mais absent = REFUS explicite (jamais un PASS tacite).
+    */
+    'artifacts' => [
+        'ffprobe_enabled' => env('L4_ARTIFACT_FFPROBE_ENABLED', true),
+        'ffprobe_binary' => env('L4_FFPROBE_BINARY'),
+        'ffprobe_timeout' => (int) env('L4_FFPROBE_TIMEOUT', 15),
+        // Bornes FFprobe : éviter un scan interminable sur un gros fichier.
+        'ffprobe_probesize' => (string) env('L4_FFPROBE_PROBESIZE', '100M'),
+        'ffprobe_analyzeduration' => (string) env('L4_FFPROBE_ANALYZEDURATION', '100000000'),
+        'ffprobe_max_output_bytes' => (int) env('L4_FFPROBE_MAX_OUTPUT', 262144),
+        // Le contrat L3 -> L4 n'impose pas la piste audio : ne pas en faire
+        // une règle arbitraire. Activer seulement si le contrat l'exige.
+        'require_audio' => env('L4_ARTIFACT_REQUIRE_AUDIO', false),
+        // Tolérance entre la durée du conteneur et celle de la piste vidéo.
+        'duration_drift_seconds' => (float) env('L4_ARTIFACT_DURATION_DRIFT', 2.0),
+        'max_file_bytes' => (int) env('L4_ARTIFACT_MAX_BYTES', 8 * 1024 * 1024 * 1024),
+    ],
+
+    /*
+    |----------------------------------------------------------------------
     | Uploads
     |----------------------------------------------------------------------
     */
@@ -183,11 +208,13 @@ return [
     'scheduling' => [
         'enabled' => env('L4_SCHEDULING_ENABLED', true),
         'max_days_ahead' => 30,
-        // Deux vidéos publiées par chaîne et par jour (08:00 et 20:30
+        // Deux vidéos publiées par chaîne et par jour (08:00 et 20:00
         // Casablanca), soit 4 vidéos/jour au total (2 FR + 2 AR). Le rendu
         // L3 est monothread : au-delà, le retard s'accumule indéfiniment.
-        // Le quota Google reste par projet.
+        // Le quota Google/YouTube reste par projet (bucket API séparé).
         'max_per_channel_per_day' => max(1, (int) env('L4_MAX_PER_CHANNEL_PER_DAY', 2)),
+        // Garde-fou global : jamais plus de 4 vidéos/jour au total (toutes chaînes).
+        'max_per_day_total' => max(1, (int) env('L4_MAX_PER_DAY_TOTAL', 4)),
     ],
 
     /*

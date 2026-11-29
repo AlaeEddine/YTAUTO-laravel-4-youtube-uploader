@@ -28,6 +28,13 @@ class YoutubeGatewayFactory
         }
 
         if (config('youtube.gateway') === 'fake') {
+            // Mode simulation strictement réservé aux environnements non-prod.
+            if (app()->environment('production')) {
+                throw new L4Exception(
+                    'YOUTUBE_GATEWAY=fake est interdit en production : aucun appel réel ne peut être simulé.'
+                );
+            }
+
             return new FakeYoutubeGateway($channel);
         }
 

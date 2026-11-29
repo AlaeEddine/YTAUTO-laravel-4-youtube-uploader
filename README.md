@@ -21,29 +21,42 @@ Instagram, LinkedIn — chacun avec sa version FR et sa version AR).
 | Règle | Mise en œuvre |
 |---|---|
 | L3 est la source de vérité, **en lecture seule** | SQL brut (SELECT uniquement) dans `App\Services\L4\L3Reader` + modèle `App\Models\NarrationJob` qui **lève une exception sur toute écriture** (save/create/update/delete/truncate/updateOrCreate…) |
-| Écriture **uniquement** dans les tables `l4_*` | 9 migrations créant uniquement des tables préfixées `l4_` (+ `l4_jobs`, `l4_failed_jobs`, `l4_migrations`) |
+| Écriture **uniquement** dans les tables `l4_*` | 24 migrations créant uniquement des tables préfixées `l4_` (+ `l4_jobs`, `l4_failed_jobs`, `l4_migrations`) |
 | Jamais de `migrate:fresh` / `db:wipe` / truncate / drop | **Bloqués physiquement** : `AppServiceProvider` intercepte la commande et lève une exception (voir `blockDestructiveCommands`). `migrate` et `migrate:rollback` restent autorisés et ne touchent que les tables L4 (registre `l4_migrations`) |
 | APP_KEY de L4 **neuf et privé** | Généré à l'installation (chiffrement des tokens OAuth). Ne jamais copier celui de L1/L2/L3 |
 | Isolation des composants partagés | File de queue dédiée **`l4-database` → table `l4_jobs`** (+ `l4_failed_jobs`), sessions et cache en driver `file`, migrations dans `l4_migrations` : **les workers L2/L3 (table `jobs`) ne peuvent jamais consommer un job L4** |
 | Secrets jamais en clair ni dans les logs | Tokens chiffrés en base (casts `encrypted`), `SecretScrubber` masque jetons/clés/URLs signées dans `last_error` et `l4_upload_events` |
+
+> **Rollback :** plusieurs `down()` suppriment et réinsèrent des créneaux ou
+> sont des no-op (données non restaurables à l'identique). Avant tout
+> `migrate:rollback --step=`, faire une sauvegarde de la base `joboffers`.
+> Les fonctions qui écrasent des données ne sont pas réversibles.
 
 ## 2. Prérequis
 
 - XAMPP (Apache + MySQL) avec **PHP ≥ 8.2** (validé jusqu'à 8.5) et les
   extensions `pdo_mysql`, `curl`, `openssl`, `mbstring`, `fileinfo` (fournies
   par XAMPP).
+- **FFprobe obligatoire** (fourni par FFmpeg) accessible dans le `PATH`, ou
+  chemin explicite dans `L4_FFPROBE_BINARY`. L4 l'utilise en lecture seule
+  pour refuser tout MP4 L3 non décodable ; son absence est un refus explicite,
+  pas une validation silencieuse. FFmpeg n'est nécessaire que pour régénérer
+  les fixtures de test.
 - MySQL démarré, base partagée `joboffers` existante (déjà créée par L1/L2/L3).
 - L3 doit avoir déjà migré sa table `narration_jobs`.
+- Composer 2.x pour installer les dépendances (`composer install --no-dev` en
+  production, `composer install` pour rejouer les tests).
 
-> Le dossier fourni contient déjà `vendor/` (aucun `composer install`
-> nécessaire). Node.js n'est pas requis.
+> Le ZIP de release est une archive **source** : `vendor/` n'est pas embarqué
+> (dépendances régénérables). Node.js n'est pas requis : le CSS est statique.
+> Ne pas utiliser `composer setup` (il régénérerait `APP_KEY` et lancerait npm).
 
 ## 3. Installation (Windows / XAMPP)
 
 1. **Décompresser** l'archive dans
    `C:\Users\Admin\Downloads\YTautomation\laravel-4-youtube-uploader`.
 
-2. **Vérifier le `.env`** (fourni pré-rempli) :
+2. **Créer le `.env` depuis `.env.example`** (aucun secret n'est fourni dans le ZIP) puis générer `php artisan key:generate` :
 
    ```dotenv
    APP_URL=http://l4.ytauto.local
@@ -69,8 +82,8 @@ Instagram, LinkedIn — chacun avec sa version FR et sa version AR).
    > client Web nouvellement créé n'a **aucune URI pré-enregistrée** :
    > il faut ajouter soi-même les deux entrées ci-dessous (voir §4).
 
-   Un `APP_KEY` neuf a déjà été généré pour L4. Ne touchez jamais aux
-   `APP_KEY` de L1/L2/L3.
+   Un `APP_KEY` neuf doit être généré pour L4. Ne copiez jamais les
+   `APP_KEY` de L1/L2/L3 (les tokens OAuth chiffrés deviendraient illisibles).
 
 3. **Hosts** — ajouter dans `C:\Windows\System32\drivers\etc\hosts` :
 
@@ -259,18 +272,20 @@ chaîne (sinon `playlist_status = skipped`).
    `scheduled → published` quand `publish_at` est atteint.
 7. **Retries** : `tries=5`, backoff `60/300/900/3600 s`, un seul upload
    concurrent par chaîne (verrou libéré si le worker meurt),
-   `retry_after=1800 s` : un worker tué en plein upload => le job redevient
-   disponible et **reprend sans doublon**. Les uploads bloqués en
-   `uploading`/`processing` depuis plus de 30 min sont re-dispatchés
-   automatiquement par `l4:sync` (auto-guérison).
+   `retry_after=3900 s` (> timeout 3600 s) : un worker tué en plein upload
+   redevient disponible **sans doublon**. Un upload bloqué sans ID YouTube
+   n'est jamais redispatché automatiquement (intervention humaine requise) ;
+   seules les reprises sûres, avec ID ou après réservation confirmée, sont
+   automatisées après 70 min sans job en file.
 
 ### Quota YouTube (codé en dur dans `QuotaService`)
 
 - 10 000 unités/jour/projet, reset à **minuit Pacific Time** (la date de
   comptage est calculée dans le fuseau `America/Los_Angeles`) ;
 - coût d'une vidéo : `1600 + 50 + 400 + 50 + 50 = 2150` unités ;
-- donc **4 uploads/jour/projet maximum** (marge de sécurité), 8/jour au
-  total avec les deux projets ;
+- donc **4 uploads/jour/projet maximum** (marge de sécurité), et **2 par
+  chaîne / 4 au total** dans `config/youtube.php` (`L4_MAX_PER_CHANNEL_PER_DAY`,
+  `L4_MAX_PER_DAY_TOTAL`) ;
 - avant chaque upload : lecture de `l4_quota_usage`, refus propre si
   insuffisant (statut `skipped`, message explicite, relance possible le
   lendemain via « Réessayer »).
@@ -311,7 +326,7 @@ chaînes. **Ne jamais laisser `fake` en production.**
 
 ## 9. Tests d'acceptation — comment les rejouer
 
-La suite automatisée couvre les critères (78 tests, 311 assertions) :
+La suite automatisée couvre les critères (175 tests réussis, 928 assertions, 1 skip structurel couvert par la suite MySQL dédiée) :
 
 ```bat
 php artisan test

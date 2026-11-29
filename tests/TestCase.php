@@ -45,7 +45,14 @@ abstract class TestCase extends BaseTestCase
 
         @mkdir($base.'/'.$subdir, 0777, true);
 
-        file_put_contents("{$base}/{$subdir}/{$name}", random_bytes($bytes));
+        // Les MP4 de test sont de VRAIS fichiers audio/vidéo générés par
+        // FFmpeg et vérifiés par FFprobe. Les autres médias restent des
+        // octets aléatoires (seule la taille est contrôlée par L4).
+        if (str_ends_with(strtolower($name), '.mp4')) {
+            copy(__DIR__.'/Fixtures/mp4/valid_av.mp4', "{$base}/{$subdir}/{$name}");
+        } else {
+            file_put_contents("{$base}/{$subdir}/{$name}", random_bytes($bytes));
+        }
 
         return "{$subdir}/{$name}";
     }

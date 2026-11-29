@@ -229,7 +229,10 @@ class SocialPublishingService
      */
     private function payloadFor(Upload $upload, string $platform, string $locale): array
     {
-        $video = $this->storage->check($upload->video_path_l3, 'vidéo sociale');
+        // Même frontière de confiance que pour YouTube : la distribution
+        // sociale consomme le MP4 L3, elle ne peut pas se contenter d'une
+        // présence/taille (un MP4 tronqué doit être refusé ici aussi).
+        $video = $this->storage->checkVideo($upload->video_path_l3);
 
         if (! $video['ok']) {
             return [null, $video['error']];

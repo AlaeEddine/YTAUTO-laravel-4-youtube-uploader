@@ -59,6 +59,23 @@ class QuotaService
         return ($now ?? Carbon::now())->timezone('America/Los_Angeles')->toDateString();
     }
 
+    /**
+     * Prochain reset du quota YouTube (minuit Pacific Time), en UTC.
+     * Le bucket videos.insert et le pool 10k unités se réinitialisent à 00:00 PT.
+     */
+    public static function nextResetAtUtc(?CarbonInterface $now = null): Carbon
+    {
+        $pt = ($now ?? Carbon::now())->copy()->timezone('America/Los_Angeles');
+
+        return $pt->copy()->startOfDay()->addDay()->utc();
+    }
+
+    /** Le créneau donné tombe avant le prochain reset PT (même jour quota PT). */
+    public static function isBeforeNextPtReset(CarbonInterface $at, ?CarbonInterface $now = null): bool
+    {
+        return Carbon::instance($at)->lt(self::nextResetAtUtc($now));
+    }
+
     public function usageFor(string $googleProject, ?string $date = null): QuotaUsage
     {
         return QuotaUsage::firstOrNew([
@@ -79,7 +96,7 @@ class QuotaService
 
         if ($usage->exists && $usage->uploads_count >= $uploadLimit) {
             return [false, sprintf(
-                'Quota du jour atteint pour le projet %s : %d/%d uploads effectués. Le bucket videos.insert se réinitialise à minuit (Pacific Time). L\'upload reste enregistré (statut « ignoré ») : relancez-le demain via « Réessayer » ou php artisan l4:retry.',
+                'Quota API YouTube (bucket videos.insert) atteint pour le projet %s : %d/%d uploads enregistrés aujourd\'hui (reset minuit Pacific Time). Ce n\'est pas la cadence interne 08:00/20:00. L\'upload reste enregistré (statut « ignoré ») : relancez-le après reset quota via « Réessayer » ou php artisan l4:retry.',
                 $googleProject, $usage->uploads_count, $uploadLimit
             )];
         }

@@ -407,7 +407,7 @@ class OfferSelector
     {
         $empty = ['global' => 0.0, 'buckets' => []];
 
-        if (! config('selection.learning.enabled', true)) {
+        if (! config('selection.learning.enabled', false)) {
             return $empty;
         }
 

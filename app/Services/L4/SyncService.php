@@ -50,7 +50,7 @@ class SyncService
     public function sync(?callable $log = null, bool $dryRun = false): array
     {
         $stats = array_fill_keys(
-            ['discovered', 'created', 'skipped', 'dispatched', 'promoted', 'redispatched', 'resumed_after_pause', 'slots_reconciled', 'enrich_retried', 'rechecked', 'crosslinked', 'social_created', 'social_polished'],
+            ['discovered', 'created', 'skipped', 'dispatched', 'promoted', 'redispatched', 'resumed_after_pause', 'slots_reconciled', 'enrich_retried', 'quota_wait_redispatched', 'rechecked', 'crosslinked', 'social_created', 'social_polished'],
             0
         );
 
@@ -123,6 +123,7 @@ class SyncService
                 // vérifiée et des erreurs transitoires. Aucun appel YouTube
                 // tant que la vidéo n'a pas déjà été uploadée ; aucun re-upload.
                 $stats['enrich_retried'] = $this->retryFailedEnrichments($log);
+                $stats['quota_wait_redispatched'] = $this->retryQuotaWaitUploads($log);
 
                 $crossLinked = $this->crossLinks->pass($log);
                 $stats['crosslinked'] = ($stats['crosslinked'] ?? 0) + $crossLinked;
@@ -141,6 +142,66 @@ class SyncService
         }
 
         return $stats;
+    }
+
+    /**
+     * Re-dispatch uploads bloqués par quota API mais dont le prochain reset PT
+     * est passé. Ne touche pas aux skipped définitifs hors fenêtre de reset.
+     */
+    private function retryQuotaWaitUploads(?callable $log): int
+    {
+        $count = 0;
+        Upload::query()
+            ->where('status', Upload::STATUS_PENDING)
+            ->whereNull('youtube_video_id')
+            ->whereNotNull('meta->quota_blocked->next_reset_utc')
+            ->where('updated_at', '<', now()->subMinutes(2))
+            ->with('channel')
+            ->orderBy('id')
+            ->chunkById(50, function ($uploads) use (&$count, $log): void {
+                foreach ($uploads as $upload) {
+                    $next = data_get($upload->meta, 'quota_blocked.next_reset_utc');
+                    if (! is_string($next) || $next === '') {
+                        continue;
+                    }
+                    try {
+                        $resetAt = Carbon::parse($next);
+                    } catch (\Throwable) {
+                        continue;
+                    }
+                    if ($resetAt->isFuture()) {
+                        continue;
+                    }
+                    [$ok] = $this->quota->canUpload((string) $upload->channel?->google_project);
+                    if (! $ok) {
+                        continue;
+                    }
+
+                    // Si le créneau initial est déjà passé, réaffecter au prochain créneau légal.
+                    $publishAt = $upload->publish_at;
+                    if ($publishAt !== null && $publishAt->isPast()) {
+                        $next = $this->scheduler->nextSlot($upload->channel, now(), $upload->id);
+                        if ($next === null) {
+                            $log && $log("Upload #{$upload->id} : quota réinitialisé mais aucun créneau légal disponible.");
+                            continue;
+                        }
+                        $upload->publish_at = $next;
+                        $upload->status = Upload::STATUS_PENDING;
+                    }
+
+                    $dispatch = $this->uploads->dispatchSafely($upload);
+                    if ($dispatch['ok']) {
+                        $meta = (array) $upload->meta;
+                        unset($meta['quota_blocked']);
+                        $upload->meta = $meta;
+                        $upload->save();
+                        $count++;
+                        $log && $log("Upload #{$upload->id} : quota PT réinitialisé, re-dispatch automatique.");
+                    }
+                }
+            });
+
+        return $count;
     }
 
     /**
@@ -338,17 +399,46 @@ class SyncService
                     ));
                 }
 
-                // Un upload « skipped » parce que le pack L3 était incomplet
-                // doit REVENIR automatiquement quand le pack est régénéré.
-                // Auparavant seul l4:retry manuel le réactivait : un pack
-                // corrigé côté L3 restait ignoré indéfiniment.
+                // Réactivation conservatrice : uniquement les statuts
+                // « skipped » / « failed » sans ID YouTube et sans marqueur
+                // « upload non confirmé ». Les statuts uploading/processing/
+                // scheduled/published ne sont jamais réinitialisés ici.
+                $videoPath = (string) ($existing->video_path_l3 ?? '');
+                $rowPath = (string) ($row->video_path ?? '');
+                $artifact = $videoPath !== '' ? $this->storage->checkVideo($videoPath) : null;
+                $sameArtifact = $videoPath !== '' && $videoPath === $rowPath;
+                $reactivatableStatus = in_array(
+                    $existing->status,
+                    [Upload::STATUS_SKIPPED, Upload::STATUS_FAILED],
+                    true
+                );
+                $safe = ! $existing->youtube_video_id
+                    && ! $existing->hasUnconfirmedUpload()
+                    && $reactivatableStatus;
+
+                if ($artifact !== null && ! $artifact['ok']) {
+                    $log && $log("Upload #{$existing->id} non réactivé : artefact L3 inexploitable — {$artifact['error']}");
+                }
+                if (! $sameArtifact) {
+                    $log && $log("Upload #{$existing->id} non réactivé : le chemin d'artefact L3 a changé ou est vide.");
+                }
+                if (! $safe) {
+                    $log && $log("Upload #{$existing->id} non réactivé : statut/ID YouTube/upload non confirmé interdisant une réactivation automatique.");
+                }
+
                 $packReady = trim((string) ($row->youtube_title ?? '')) !== ''
                     && ! empty($row->youtube_generated_at)
-                    && trim((string) ($row->video_path ?? '')) !== ''
-                    && $channel->is_active;
+                    && $sameArtifact
+                    && $artifact !== null
+                    && $artifact['ok']
+                    && $channel->is_active
+                    && $channel->refresh_token
+                    && $safe;
 
                 if ($packReady) {
                     if (! $dryRun) {
+                        $previousStatus = $existing->status;
+                        $previousError = (string) $existing->last_error;
                         $existing->status = Upload::STATUS_PENDING;
                         $existing->last_error = null;
 
@@ -359,9 +449,15 @@ class SyncService
                         }
 
                         $existing->save();
+                        $this->recordEvent(
+                            $existing,
+                            'upload',
+                            "Réactivation {$previousStatus} -> pending : artefact L3 valide et pack régénéré. Raison précédente : ".($previousError !== '' ? $previousError : 'n/a')
+                        );
 
-                        if ($channel->refresh_token) {
-                            $this->uploads->dispatch($existing);
+                        $dispatch = $this->uploads->dispatchSafely($existing);
+                        if (! $dispatch['ok']) {
+                            $log && $log("Upload #{$existing->id} réactivé mais dispatch refusé : {$dispatch['reason']}");
                         }
                     }
 
@@ -403,6 +499,14 @@ class SyncService
             'category_id' => $channel->default_category_id,
         ];
 
+        // Contrat d'entrée : tout artefact absent, corrompu ou non décodable
+        // est refusé ICI, avant création d'un upload pending et avant tout
+        // dispatch. Le pipeline conserve néanmoins sa propre validation (elle
+        // est la frontière incontournable pour tous les chemins).
+        $videoPath = (string) ($row->video_path ?? '');
+        $artifact = $this->storage->checkVideo($videoPath);
+        $artifactInvalid = ! $artifact['ok'];
+
         // Raison d'ignorage (le pack YouTube doit être régénéré CÔTÉ L3)
         if (trim((string) ($row->youtube_title ?? '')) === '') {
             $data['status'] = Upload::STATUS_SKIPPED;
@@ -410,9 +514,12 @@ class SyncService
         } elseif (empty($row->youtube_generated_at)) {
             $data['status'] = Upload::STATUS_SKIPPED;
             $data['last_error'] = 'Pack YouTube non généré côté L3 (youtube_generated_at absent) — régénérez-le depuis L3 (dashboard ou POST /api/youtube/'.$row->id.').';
-        } elseif (trim((string) ($row->video_path ?? '')) === '') {
+        } elseif (trim($videoPath) === '') {
             $data['status'] = Upload::STATUS_SKIPPED;
             $data['last_error'] = 'Aucun fichier vidéo (video_path vide) côté L3.';
+        } elseif ($artifactInvalid) {
+            $data['status'] = Upload::STATUS_SKIPPED;
+            $data['last_error'] = 'Artefact vidéo L3 inexploitable — régénération requise côté L3 : '.$artifact['error'];
         } elseif (! $channel->is_active) {
             $data['status'] = Upload::STATUS_SKIPPED;
             $data['last_error'] = "Chaîne {$channel->code} inactive (l4_channels.is_active = 0).";
@@ -420,13 +527,18 @@ class SyncService
             $data['status'] = Upload::STATUS_PENDING;
 
             // Le créneau est figé À LA CRÉATION, pas au moment où le worker
-            // finit par traiter le job. Sans cela, un upload créé le 23 à
-            // 00h39 mais absorbé par YT_PIPELINE_PAUSED jusqu'à 20h25 se
-            // voyait attribuer le créneau du 24 : la vidéo n'apparaissait
-            // jamais « aujourd'hui » alors que le moteur avait bien travaillé.
+            // finit par traiter le job.
             [$privacy, $publishAt] = $this->scheduler->resolve($channel);
             $data['privacy'] = $privacy;
             $data['publish_at'] = $publishAt;
+
+            $probe = new Upload(array_merge($data, ['channel_id' => $channel->id]));
+            $probe->setRelation('channel', $channel);
+            $guard = $this->scheduler->guardUpload($probe, $publishAt);
+            if (! ($guard['ok'] ?? false)) {
+                $data['status'] = Upload::STATUS_SKIPPED;
+                $data['last_error'] = (string) ($guard['reason'] ?? 'Cadence interne refusée.');
+            }
         }
 
         if ($dryRun) {
@@ -449,12 +561,20 @@ class SyncService
         }
 
         if ($channel->refresh_token) {
-            $this->uploads->dispatch($upload);
-            $stats['dispatched'] = ($stats['dispatched'] ?? 0) + 1;
-            $log && $log(sprintf(
-                'Job L3 #%d → upload #%d créé (chaîne %s) et dispatché.',
-                $row->id, $upload->id, $channel->code
-            ));
+            $dispatch = $this->uploads->dispatchSafely($upload);
+            if ($dispatch['ok']) {
+                $stats['dispatched'] = ($stats['dispatched'] ?? 0) + 1;
+                $log && $log(sprintf(
+                    'Job L3 #%d → upload #%d créé (chaîne %s) et dispatché.',
+                    $row->id, $upload->id, $channel->code
+                ));
+            } else {
+                $stats['skipped'] = ($stats['skipped'] ?? 0) + 1;
+                $log && $log(sprintf(
+                    'Job L3 #%d → upload #%d créé (chaîne %s) mais non dispatché : %s',
+                    $row->id, $upload->id, $channel->code, $dispatch['reason']
+                ));
+            }
         } else {
             $log && $log(sprintf(
                 'Job L3 #%d → upload #%d créé (chaîne %s), EN ATTENTE : OAuth non configuré (php artisan l4:auth %s).',
@@ -605,28 +725,94 @@ class SyncService
     }
 
     /**
-     * Auto-guérison : uploads restés en uploading/processing (worker tué
-     * en plein traitement) re-dispatchés après 30 minutes d'inactivité.
-     * La reprise est sans doublon : youtube_video_id déjà enregistré =>
-     * pas de re-upload, l'enrichissement reprend où il s'était arrêté.
+     * Auto-guérison : uploads restés en uploading/processing (worker tué,
+     * dispatch perdu entre réservation et queue, crash). Reprise idempotente
+     * uniquement si aucun job L4 n'est en file pour cet upload.
+     *
+     * Règles de sécurité:
+     * - uploading sans youtube_video_id: réservé mais non confirmé; récupérable
+     *   après délai > retry_after queue (jamais en plein vol).
+     * - processing/uploading avec youtube_video_id: reprise enrichissement sans re-upload.
+     * - jamais de double dispatch si un job actif/réservé existe.
      *
      * @param  array<string, int>  $stats
      */
     private function redispatchStuck(array &$stats, ?callable $log): void
     {
+        $delay = max(5, (int) config('youtube.upload.recover_stuck_after_minutes', 70));
+        $queued = $this->queuedUploadIds();
         $stuck = Upload::query()
             ->whereIn('status', [Upload::STATUS_UPLOADING, Upload::STATUS_PROCESSING])
-            ->where('updated_at', '<', now()->subMinutes(30))
+            ->where('updated_at', '<', now()->subMinutes($delay))
+            ->orderBy('id')
             ->get();
 
         foreach ($stuck as $upload) {
+            if (in_array((int) $upload->id, $queued, true)) {
+                $log && $log("Upload #{$upload->id} : blocage détecté mais job encore en file, aucun re-dispatch.");
+                continue;
+            }
+
+                    // Réservation uploading OU processing sans ID YouTube : ne jamais
+            // redispatcher automatiquement. Un crash peut survenir après
+            // l'envoi à YouTube mais avant la persistance locale.
+            if (in_array($upload->status, [Upload::STATUS_UPLOADING, Upload::STATUS_PROCESSING], true)
+                && ! $upload->youtube_video_id) {
+                $reason = $upload->hasUnconfirmedUpload()
+                    ? 'upload non confirmé — intervention humaine requise'
+                    : 'réservation orpheline sans confirmation YouTube — reprise auto interdite';
+                $log && $log("Upload #{$upload->id} : {$reason}.");
+                $stats['skipped'] = ($stats['skipped'] ?? 0) + 1;
+                continue;
+            }
+
+            $previous = $upload->status;
             $upload->status = Upload::STATUS_PENDING;
             $upload->save();
 
-            $this->uploads->dispatch($upload);
-            $stats['redispatched']++;
-            $log && $log("Upload #{$upload->id} : re-dispatch après blocage détecté (reprise sans doublon).");
+            $dispatch = $this->uploads->dispatchSafely($upload);
+            if ($dispatch['ok']) {
+                $stats['redispatched'] = ($stats['redispatched'] ?? 0) + 1;
+                $this->recordEvent($upload, 'recover_stuck', "Récupération idempotente depuis {$previous} après {$delay} min sans job en file.");
+                $log && $log("Upload #{$upload->id} : récupération {$previous} -> redispatch (sans doublon, aucun job en file).");
+            } else {
+                $upload->refresh();
+                if ($upload->status === Upload::STATUS_PENDING && ! $upload->youtube_video_id) {
+                    // Garder pending pour prochaine tentative, mais tracer la raison.
+                    $upload->last_error = $dispatch['reason'] ?: $upload->last_error;
+                    $upload->save();
+                }
+                $stats['skipped'] = ($stats['skipped'] ?? 0) + 1;
+                $log && $log("Upload #{$upload->id} : récupération {$previous} refusée — {$dispatch['reason']}");
+            }
         }
+    }
+
+    /** IDs des uploads déjà présents dans la file L4. */
+    private function queuedUploadIds(): array
+    {
+        $connection = (string) (config('queue.connections.l4-database.connection') ?: config('database.default'));
+        $table = (string) config('queue.connections.l4-database.table', 'l4_jobs');
+        try {
+            $rows = \Illuminate\Support\Facades\DB::connection($connection)->table($table)->select(['id', 'payload'])->get();
+        } catch (\Throwable $e) {
+            // keep safe fallback but expose in tests for diagnosis
+            if (app()->runningUnitTests()) throw $e;
+            return [];
+        }
+        $ids = [];
+        foreach ($rows as $row) {
+            $payload = json_decode((string) $row->payload, true);
+            $command = (string) (is_array($payload) ? ($payload['data']['command'] ?? '') : '');
+            if ($command === '' || ! str_contains($command, 'ProcessUploadJob')) {
+                continue;
+            }
+            $job = @unserialize($command, ['allowed_classes' => [\App\Jobs\ProcessUploadJob::class]]);
+            if ($job instanceof \App\Jobs\ProcessUploadJob) {
+                $ids[] = (int) $job->uploadId;
+            }
+        }
+        return array_values(array_unique($ids));
     }
 
     /** @return list<int> */

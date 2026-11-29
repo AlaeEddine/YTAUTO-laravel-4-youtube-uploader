@@ -18,7 +18,7 @@ class SelectOffersCommand extends Command
     protected $signature = 'l4:select
         {--date= : Jour à sélectionner (Y-m-d, défaut : aujourd\'hui à Casablanca)}
         {--channel= : Limiter à une chaîne (fr|ar)}
-        {--slot= : Limiter à un slot (1=08:00, 2=20:00)}
+        {--slot= : Limiter à un slot (1=08:00, 2=20:00 Africa/Casablanca)}
         {--force : Remplacer la sélection du jour}
         {--dry-run : Afficher le classement sans rien enregistrer}
         {--top=10 : Nombre de candidats affichés en simulation}';

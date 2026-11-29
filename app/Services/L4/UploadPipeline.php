@@ -14,6 +14,7 @@ use App\Services\L4\Support\SecretScrubber;
 use Google\Service\Exception as GoogleServiceException;
 use GuzzleHttp\Exception\TransferException;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 
 /**
@@ -85,34 +86,84 @@ class UploadPipeline
             return;
         }
 
-        // 2) Hard-stop quota AVANT tout upload (jamais de dépassement).
+        // 2) Garde cadence interne AVANT tout appel YouTube.
+        $cadence = app(PublishingScheduler::class)->guardUploadAtomic($upload);
+        if (! ($cadence['ok'] ?? false)) {
+            $upload->status = Upload::STATUS_SKIPPED;
+            $upload->last_error = (string) ($cadence['reason'] ?? 'Cadence interne refusée.');
+            $upload->save();
+            $this->event($upload, 'upload', code: 'cadence_guard', error: $upload->last_error);
+
+            return;
+        }
+
+        // 3) Hard-stop quota API YouTube AVANT tout upload (jamais de dépassement).
         [$quotaOk, $quotaReason] = $this->quota->canUpload($channel->google_project);
 
         if (! $quotaOk) {
-            $upload->status = Upload::STATUS_SKIPPED;
-            $upload->last_error = $quotaReason;
-            $upload->save();
+            $slotAt = $upload->publish_at;
+            $nextReset = QuotaService::nextResetAtUtc();
+            $beforeReset = $slotAt !== null && QuotaService::isBeforeNextPtReset($slotAt);
 
+            $upload->last_error = $quotaReason;
+
+            if ($beforeReset) {
+                // Créneau planifié avant reset PT (ex: 08:00 Casa hiver = 23:00 PT veille):
+                // ne pas perdre l'upload; le garder pending pour re-dispatch après reset.
+                $upload->status = Upload::STATUS_PENDING;
+                $upload->meta = array_merge((array) $upload->meta, [
+                    'quota_blocked' => [
+                        'at' => Carbon::now()->toIso8601String(),
+                        'reason' => $quotaReason,
+                        'quota_date_at_slot' => QuotaService::quotaDate($slotAt),
+                        'next_reset_utc' => $nextReset->toIso8601String(),
+                        'publish_at_utc' => $slotAt->copy()->utc()->toIso8601String(),
+                    ],
+                ]);
+                $upload->save();
+                $this->event($upload, 'upload', code: 'quota_wait_reset', error: $quotaReason.' Prochain reset PT: '.$nextReset->toIso8601String().'.');
+
+                return;
+            }
+
+            $upload->status = Upload::STATUS_SKIPPED;
+            $upload->save();
             $this->event($upload, 'upload', code: 'quota_hard_stop', error: $quotaReason);
 
             return;
         }
 
-        // 3) Fichier vidéo L3 (existence + taille > 0).
-        $video = $this->storage->check($upload->video_path_l3, 'vidéo');
+        // 3) Artefact vidéo L3 : présence, taille > 0 ET intégrité MP4.
+        // Un MP4 tronqué/corrompu est refusé LOCALEMENT : aucun appel
+        // YouTube, aucun quota consommé, erreur remontée vers L3 via un
+        // événement traçable (source_ref + narration_job_id).
+        $video = $this->storage->checkVideo($upload->video_path_l3);
 
         if (! $video['ok']) {
-            $this->fail($upload, $video['error']);
+            $this->fail($upload, $video['error'], (string) ($video['code'] ?? 'invalid_video_artifact'));
 
             return;
         }
 
-        // 4) Programmation éventuelle (créneaux l4_upload_slots).
-        // Le créneau est décidé à l'INGESTION (SyncService), pas ici : un
-        // upload absorbé par l'arrêt d'urgence et re-dispatché 20 h plus tard
-        // ne doit PAS se voir repousser au lendemain sous prétexte que son
-        // créneau du jour est passé entre-temps. On ne recalcule que pour les
-        // lignes historiques sans publish_at.
+        // 4) TOCTOU : l'artefact peut avoir été remplacé entre la validation
+        // structurelle/FFprobe et la consommation. Son identité est
+        // revérifiée au dernier moment, avant transition de statut et avant
+        // tout appel YouTube. Aucune copie volumineuse n'est introduite :
+        // les médias L3 sont horodatés et traités comme immuables.
+        $fresh = $this->storage->assertUnchanged(
+            (string) $upload->video_path_l3,
+            (string) ($video['identity'] ?? '')
+        );
+
+        if (! $fresh['ok']) {
+            $this->fail($upload, (string) $fresh['error'], 'invalid_video_artifact');
+
+            return;
+        }
+
+        // 5) Programmation éventuelle (créneaux l4_upload_slots). Décidée à
+        // l'ingestion (SyncService) : on ne recalcule que pour les lignes
+        // historiques sans publish_at.
         $publishAt = $upload->publish_at;
         $privacy = $upload->privacy ?: $channel->default_privacy;
 
@@ -127,7 +178,7 @@ class UploadPipeline
             'attempts' => $upload->attempts + 1,
         ])->save();
 
-        // 5) Upload resumable.
+        // 6) Upload resumable.
         $startedAt = microtime(true);
 
         try {
@@ -158,7 +209,7 @@ class UploadPipeline
         $this->quota->recordUpload($channel->google_project);
         $this->event($upload, 'upload', durationMs: $durationMs);
 
-        // 6) Enrichissement non bloquant + finalisation.
+        // 7) Enrichissement non bloquant + finalisation.
         $this->enrich($upload);
     }
 
@@ -381,13 +432,25 @@ class UploadPipeline
     }
 
     /** Échec définitif local (aucun appel API). */
-    private function fail(Upload $upload, string $message): void
+    private function fail(Upload $upload, string $message, string $code = 'local_check'): void
     {
         $upload->status = Upload::STATUS_FAILED;
         $upload->last_error = SecretScrubber::clean($message);
         $upload->save();
 
-        $this->event($upload, 'upload', code: 'local_check', error: $message);
+        $this->event($upload, 'upload', code: $code, error: $message);
+
+        if ($code === 'invalid_video_artifact') {
+            // Traçabilité amont : L4 ne écrit jamais dans L3, mais consigne
+            // l'artefact fautif avec son identifiant source pour relance.
+            Log::warning('L4 refuse un artefact L3 inexploitable — régénération L3 requise', [
+                'narration_job_id' => $upload->narration_job_id,
+                'source_ref' => $upload->source_ref,
+                'channel' => $upload->channel?->code,
+                'video_path_l3' => L3Storage::displayPath($upload->video_path_l3),
+                'reason' => $upload->last_error,
+            ]);
+        }
     }
 
     /**
@@ -420,7 +483,12 @@ class UploadPipeline
                 return 'oauth';
             }
 
-            if ($code >= 500 || $code === 429) {
+            // Les limites de débit (429 OU 403 rateLimitExceeded) sont
+            // ambiguës : YouTube a pu accepter la vidéo avant de répondre.
+            // Elles ne consomment PAS le quota journalier et ne doivent jamais
+            // déclencher un retry aveugle sur une action d'upload.
+            if ($code >= 500 || $code === 429
+                || in_array($reason, ['rateLimitExceeded', 'userRateLimitExceeded', 'sharingRateLimitExceeded'], true)) {
                 return 'retry';
             }
 
@@ -450,7 +518,11 @@ class UploadPipeline
 
         $upload->last_error = $message;
 
-        if ($action === 'upload' && $kind !== 'oauth' && $kind !== 'quota') {
+        // Seules les erreurs réellement ambiguës (réseau/timeout/5xx/429)
+        // peuvent laisser un upload orphelin chez YouTube. Une 4xx métier
+        // définitive n'est PAS traitée comme « non confirmée » : elle reste
+        // un échec permanent corrigeable sans intervention manuelle.
+        if ($action === 'upload' && $kind === 'retry') {
             // La requête a peut-être été reçue par YouTube : un retry
             // automatique risquerait de publier la même vidéo deux fois.
             $upload->last_error = Upload::UNCONFIRMED_UPLOAD_PREFIX.' — '.$message;

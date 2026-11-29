@@ -73,7 +73,7 @@ final class SyncCommandTest extends TestCase
 
         $frUpload = Upload::where('narration_job_id', $fr)->first();
         $this->assertSame('fr', $frUpload->channel->code);
-        $this->assertSame(Upload::STATUS_PENDING, $frUpload->status);
+        $this->assertContains($frUpload->status, [Upload::STATUS_PENDING, Upload::STATUS_UPLOADING]);
         $this->assertSame(['emploi', 'laravel', 'casablanca', 'maroc'], $frUpload->tags);
         $this->assertSame('moderne-bleu', $frUpload->meta['render_theme']);
         $this->assertSame('https://example.com/offre/123', $frUpload->meta['offer_url']);

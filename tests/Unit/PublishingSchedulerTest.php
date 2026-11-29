@@ -50,7 +50,7 @@ final class PublishingSchedulerTest extends TestCase
         UploadSlot::create([
             'channel_id' => $this->channel()->id,
             'weekday' => 3, // mercredi (0 = dimanche)
-            'time_of_day' => '18:30',
+            'time_of_day' => '20:00',
         ]);
 
         [$privacy, $publishAt] = app(PublishingScheduler::class)->resolve($this->channel());
@@ -58,7 +58,7 @@ final class PublishingSchedulerTest extends TestCase
         $this->assertSame('private', $privacy);
         $this->assertNotNull($publishAt);
         // stocké en UTC = 17:30 UTC quand Casablanca est à UTC+1
-        $this->assertSame('2026-11-18 17:30:00', $publishAt->format('Y-m-d H:i:s'));
+        $this->assertSame('2026-11-18 19:00:00', $publishAt->format('Y-m-d H:i:s'));
     }
 
     public function test_creneau_passe_aujourdhui_reporte_au_mercredi_suivant(): void
@@ -167,18 +167,19 @@ final class PublishingSchedulerTest extends TestCase
 
     public function test_creneaux_par_defaut_deux_fois_par_jour_et_par_chaine(): void
     {
-        $expected = ['08:00:00', '20:30:00'];
+        $expected = ['08:00:00', '20:00:00'];
 
         foreach (['fr', 'ar'] as $code) {
             $channelId = $this->channel($code)->id;
 
-            $this->assertSame(14, UploadSlot::query()->where('channel_id', $channelId)->count());
             $this->assertSame(
                 $expected,
-                UploadSlot::query()->where('channel_id', $channelId)
+                UploadSlot::query()->where('channel_id', $channelId)->where('is_active', true)
                     ->distinct()->orderBy('time_of_day')->pluck('time_of_day')->all()
             );
+            $this->assertGreaterThanOrEqual(14, UploadSlot::query()->where('channel_id', $channelId)->count());
             $this->assertSame(14, UploadSlot::query()->where('channel_id', $channelId)->where('is_active', true)->count());
+            $this->assertGreaterThan(0, UploadSlot::query()->where('channel_id', $channelId)->where('is_active', false)->count(), 'Les anciens créneaux restent désactivés, pas supprimés');
             $this->assertSame(
                 ['Africa/Casablanca'],
                 UploadSlot::query()->where('channel_id', $channelId)
@@ -187,6 +188,7 @@ final class PublishingSchedulerTest extends TestCase
         }
 
         $this->assertSame(2, (int) config('youtube.scheduling.max_per_channel_per_day'));
+        $this->assertSame(4, (int) config('youtube.scheduling.max_per_day_total'));
     }
 
     public function test_deux_uploads_le_meme_jour_le_troisieme_part_au_jour_suivant(): void
@@ -195,10 +197,10 @@ final class PublishingSchedulerTest extends TestCase
 
         $slot = app(PublishingScheduler::class)->nextSlot($channel);
 
-        // 10:00 Casablanca : 08:00 est passé, 20:30 est libre (19:30 UTC).
-        $this->assertSame('2026-11-18 19:30:00', $slot?->format('Y-m-d H:i:s'));
+        // 10:00 Casablanca : 08:00 est passé, 20:00 est libre (19:00 UTC).
+        $this->assertSame('2026-11-18 19:00:00', $slot?->format('Y-m-d H:i:s'));
 
-        foreach (['08:00', '20:30'] as $i => $time) {
+        foreach (['08:00', '20:00'] as $i => $time) {
             Upload::create([
                 'channel_id' => $channel->id,
                 'narration_job_id' => 800 + $i,
@@ -220,17 +222,17 @@ final class PublishingSchedulerTest extends TestCase
     {
         $channel = $this->channel();
 
-        // Il est 10:00 : 08:00 est échu, le prochain est 20:30 (19:30 UTC).
+        // Il est 10:00 : 08:00 est échu, le prochain est 20:00 (19:00 UTC).
         $slot = app(PublishingScheduler::class)->nextSlot($channel);
 
-        $this->assertSame('2026-11-18 19:30:00', $slot?->format('Y-m-d H:i:s'));
+        $this->assertSame('2026-11-18 19:00:00', $slot?->format('Y-m-d H:i:s'));
     }
 
     public function test_exclude_upload_id_ne_se_compte_pas_lui_meme(): void
     {
         $channel = $this->channel();
 
-        $times = ['08:00', '20:30'];
+        $times = ['08:00', '20:00'];
 
         foreach ($times as $i => $time) {
             Upload::create([
@@ -252,14 +254,88 @@ final class PublishingSchedulerTest extends TestCase
             $scheduler->nextSlot($channel)?->format('Y-m-d H:i:s')
         );
 
-        // L'upload exclu est celui de 20:30 : le jour n'est plus complet et
-        // le prochain créneau redevient 20:30 (19:30 UTC), pas le lendemain.
+        // L'upload exclu est celui de 20:00 : le jour n'est plus complet et
+        // le prochain créneau redevient 20:00 (19:00 UTC), pas le lendemain.
         $excluded = Upload::query()->where('narration_job_id', 701)->firstOrFail();
 
         $this->assertSame(
-            '2026-11-18 19:30:00', // 20:30 Casablanca
+            '2026-11-18 19:00:00', // 20:00 Casablanca
             $scheduler->nextSlot($channel, null, (int) $excluded->id)?->format('Y-m-d H:i:s')
         );
+    }
+
+    public function test_global_daily_cap_blocks_fifth_video(): void
+    {
+        $fr = $this->channel('fr');
+        $ar = $this->channel('ar');
+
+        foreach (['08:00', '20:00'] as $i => $time) {
+            Upload::create([
+                'channel_id' => $fr->id,
+                'narration_job_id' => 900 + $i,
+                'language' => 'fr-FR',
+                'title' => 'FR'.$i,
+                'video_path_l3' => 'videos/v.mp4',
+                'status' => Upload::STATUS_SCHEDULED,
+                'publish_at' => Carbon::parse('2026-11-18 '.$time, 'Africa/Casablanca')->utc(),
+            ]);
+            Upload::create([
+                'channel_id' => $ar->id,
+                'narration_job_id' => 910 + $i,
+                'language' => 'ar-MA',
+                'title' => 'AR'.$i,
+                'video_path_l3' => 'videos/v.mp4',
+                'status' => Upload::STATUS_SCHEDULED,
+                'publish_at' => Carbon::parse('2026-11-18 '.$time, 'Africa/Casablanca')->utc(),
+            ]);
+        }
+
+        $slot = app(PublishingScheduler::class)->nextSlot($fr);
+
+        $this->assertSame('2026-11-19 07:00:00', $slot?->format('Y-m-d H:i:s'));
+    }
+
+    public function test_slot_collision_is_not_reused_on_same_channel(): void
+    {
+        $channel = $this->channel('fr');
+        UploadSlot::query()->delete();
+        UploadSlot::create(['channel_id' => $channel->id, 'weekday' => 3, 'time_of_day' => '20:00', 'is_active' => true, 'timezone' => 'Africa/Casablanca']);
+
+        Upload::create([
+            'channel_id' => $channel->id,
+            'narration_job_id' => 950,
+            'language' => 'fr-FR',
+            'title' => 'Existing',
+            'video_path_l3' => 'videos/v.mp4',
+            'status' => Upload::STATUS_PENDING,
+            'publish_at' => Carbon::parse('2026-11-18 20:00:00', 'Africa/Casablanca')->utc(),
+        ]);
+
+        $slot = app(PublishingScheduler::class)->nextSlot($channel);
+        $this->assertSame('2026-11-25 19:00:00', $slot?->format('Y-m-d H:i:s'));
+    }
+
+    public function test_guard_upload_rejects_global_cap_and_slot_collision(): void
+    {
+        $fr = $this->channel('fr');
+        $ar = Channel::firstWhere('code', 'ar') ?? Channel::create([
+            'code' => 'ar', 'label' => 'AR', 'timezone' => 'Africa/Casablanca', 'language' => 'ar',
+            'youtube_channel_id' => 'UC_AR_TEST', 'google_project' => 'p-ar', 'default_privacy' => 'private', 'is_active' => true,
+        ]);
+        UploadSlot::query()->delete();
+        foreach ([$fr, $ar] as $ch) {
+            UploadSlot::create(['channel_id' => $ch->id, 'weekday' => 2, 'time_of_day' => '08:00', 'is_active' => true, 'timezone' => 'Africa/Casablanca']);
+            UploadSlot::create(['channel_id' => $ch->id, 'weekday' => 2, 'time_of_day' => '20:00', 'is_active' => true, 'timezone' => 'Africa/Casablanca']);
+        }
+        $day = Carbon::parse('2026-11-18', 'Africa/Casablanca');
+        foreach ([['ch' => $fr, 'n' => 1, 't' => '08:00'], ['ch' => $fr, 'n' => 2, 't' => '20:00'], ['ch' => $ar, 'n' => 3, 't' => '08:00'], ['ch' => $ar, 'n' => 4, 't' => '20:00']] as $r) {
+            Upload::create(['channel_id' => $r['ch']->id, 'narration_job_id' => 960 + $r['n'], 'language' => 'fr-FR', 'title' => 'T', 'video_path_l3' => 'v.mp4', 'status' => Upload::STATUS_PENDING, 'publish_at' => $day->copy()->setTimeFromTimeString($r['t'])->utc()]);
+        }
+        $probe = new Upload(['channel_id' => $fr->id, 'narration_job_id' => 970, 'publish_at' => $day->copy()->setTimeFromTimeString('08:00')->utc()]);
+        $probe->setRelation('channel', $fr);
+        $guard = app(PublishingScheduler::class)->guardUpload($probe);
+        $this->assertFalse($guard['ok']);
+        $this->assertStringContainsString('Cadence interne', $guard['reason']);
     }
 
     public function test_programmation_desactivable(): void

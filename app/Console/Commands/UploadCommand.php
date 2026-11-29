@@ -34,10 +34,9 @@ class UploadCommand extends Command
             return self::SUCCESS;
         }
 
-        try {
-            $uploads->dispatch($upload);
-        } catch (\Throwable $e) {
-            $this->components->error(SecretScrubber::clean($e->getMessage()));
+        $result = $uploads->dispatchSafely($upload);
+        if (! $result['ok']) {
+            $this->components->error(SecretScrubber::clean((string) $result['reason']));
 
             return self::FAILURE;
         }

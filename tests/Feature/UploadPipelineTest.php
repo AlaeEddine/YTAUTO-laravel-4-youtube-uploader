@@ -212,6 +212,33 @@ final class UploadPipelineTest extends TestCase
         $this->assertSame(Upload::STATUS_PUBLISHED, $this->upload->refresh()->status);
     }
 
+    public function test_quota_epuise_avec_creneau_avant_reset_pt_reste_pending(): void
+    {
+        \Illuminate\Support\Carbon::setTestNow('2026-11-30 06:30:00'); // 07:30 Casa, 22:30 PT veille
+        $this->upload->update([
+            'publish_at' => \Illuminate\Support\Carbon::parse('2026-11-30 07:00:00', 'UTC'), // 08:00 Casa, before PT reset
+            'status' => Upload::STATUS_PENDING,
+        ]);
+        QuotaUsage::create([
+            'google_project' => $this->upload->channel->google_project,
+            'usage_date' => QuotaService::quotaDate(),
+            'units_used' => 9800,
+            'uploads_count' => 1,
+        ]);
+
+        $this->pipeline()->process($this->upload->refresh());
+        $this->upload->refresh();
+
+        $this->assertSame(Upload::STATUS_PENDING, $this->upload->status);
+        $this->assertSame(0, FakeYoutubeGateway::count('upload'));
+        $this->assertNotNull($this->upload->meta['quota_blocked']['next_reset_utc'] ?? null);
+        $this->assertDatabaseHas('l4_upload_events', [
+            'upload_id' => $this->upload->id,
+            'error_code' => 'quota_wait_reset',
+        ]);
+        \Illuminate\Support\Carbon::setTestNow();
+    }
+
     public function test_fichier_video_l3_manquant_ou_vide(): void
     {
         $this->upload->update(['video_path_l3' => 'videos/inexistant.mp4']);

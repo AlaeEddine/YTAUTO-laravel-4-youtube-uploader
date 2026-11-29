@@ -60,6 +60,18 @@ trait CreatesL3Tables
             'youtube_generated_at' => now()->subHour(),
         ], $attributes);
 
+        // Les jobs "complétés" doivent référencer un artefact réellement
+        // exploitable : L4 exige désormais un MP4 valide (FFprobe inclus).
+        // Les tests qui veulent un artefact absent/corrompu fournissent
+        // explicitement leur propre `video_path` et leur propre fichier.
+        if (($attributes['video_path'] ?? null) === 'videos/job.mp4') {
+            $base = $this->fakeL3Storage();
+            @mkdir($base.'/videos', 0777, true);
+            if (! is_file($base.'/videos/job.mp4')) {
+                copy(__DIR__.'/../Fixtures/mp4/valid_av.mp4', $base.'/videos/job.mp4');
+            }
+        }
+
         return DB::table('narration_jobs')->insertGetId($attributes);
     }
 

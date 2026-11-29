@@ -146,8 +146,10 @@ return [
     ],
 
     // Apprentissage borné à partir des vues réelles (l4_analytics_snapshots).
+    // Consultatif uniquement, DESACTIVE par defaut: aucune decision
+    // automatique ne doit modifier videos, cadence, titres ou miniatures.
     'learning' => [
-        'enabled' => true,
+        'enabled' => env('L4_SELECTION_LEARNING_ENABLED', false),
         'min_samples' => 3,
         // Écart maximal appliqué au score (jamais plus de ±15 %).
         'max_effect' => 0.15,

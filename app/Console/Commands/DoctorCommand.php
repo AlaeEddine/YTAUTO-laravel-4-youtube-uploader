@@ -438,14 +438,16 @@ class DoctorCommand extends Command
             $latest = app(L3Reader::class)->latestWithVideo();
 
             if ($latest !== null && $latest->video_path) {
-                $check = $storage->check($latest->video_path, 'vidéo');
+                // Le doctor doit refléter la frontière réelle de L4 : un
+                // MP4 présent mais tronqué n'est pas un artefact valide.
+                $check = $storage->checkVideo($latest->video_path);
 
                 $this->add(
                     $check['ok'] ? self::OK : self::FAIL,
-                    'Résolution du chemin du dernier job L3 (#'.$latest->id.')',
+                    'Intégrité MP4 du dernier job L3 (#'.$latest->id.')',
                     $check['ok']
-                        ? $check['path'].' ('.number_format($check['size'] / 1048576, 2).' Mo)'
-                        : $check['error']
+                        ? $check['path'].' ('.number_format($check['size'] / 1048576, 2).' Mo, '.($check['probe']['video_codec'] ?? 'codec inconnu').')'
+                        : ($check['code'] ?? 'invalid_video_artifact').' — '.$check['error']
                 );
             }
         } catch (\Throwable $e) {

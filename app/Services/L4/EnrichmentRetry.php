@@ -98,8 +98,8 @@ final class EnrichmentRetry
     {
         $kind = self::classify($e);
 
-        if (! in_array($kind, ['permission', 'transient'], true)) {
-            return; // quota / OAuth / erreur définitive : rien à rejouer seul
+        if (! in_array($kind, ['permission', 'transient', 'quota'], true)) {
+            return; // OAuth / erreur définitive : rien à rejouer seul
         }
 
         $meta = $upload->meta ?? [];
@@ -111,9 +111,11 @@ final class EnrichmentRetry
             return;
         }
 
-        $minutes = $kind === 'permission'
-            ? self::PERMISSION_WAIT_MINUTES
-            : min(60, self::TRANSIENT_WAIT_MINUTES * (2 ** ($attempts - 1)));
+        $minutes = match ($kind) {
+            'permission' => self::PERMISSION_WAIT_MINUTES,
+            'quota' => self::minutesUntilQuotaReset(),
+            default => min(60, self::TRANSIENT_WAIT_MINUTES * (2 ** ($attempts - 1))),
+        };
 
         $retries[$step] = [
             'attempts' => $attempts,
@@ -123,6 +125,14 @@ final class EnrichmentRetry
 
         $meta['enrich_retry'] = $retries;
         $upload->meta = $meta;
+    }
+
+    private static function minutesUntilQuotaReset(): int
+    {
+        $now = Carbon::now('America/Los_Angeles');
+        $reset = $now->copy()->addDay()->startOfDay()->addMinutes(5);
+
+        return max(15, (int) $now->diffInMinutes($reset, false));
     }
 
     /**

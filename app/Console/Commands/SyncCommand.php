@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Services\L4\SyncService;
+use App\Services\L4\UploadSlotSynchronizer;
 use Illuminate\Console\Command;
 
 /**
@@ -15,9 +16,17 @@ class SyncCommand extends Command
 
     protected $description = 'Détecter les nouveaux jobs L3 complétés et créer les uploads (idempotent, curseur persistant)';
 
-    public function handle(SyncService $sync): int
+    public function handle(SyncService $sync, UploadSlotSynchronizer $slots): int
     {
         $dryRun = (bool) $this->option('dry-run');
+
+        // Auto-guérison des créneaux à chaque passage (3 min) : un upload créé
+        // alors que l4_upload_slots est vide partirait en publication
+        // immédiate. On reconstruit d'abord 10:00 / 22:00 pour toutes les
+        // chaînes, sans jamais toucher aux uploads existants.
+        if (! $dryRun) {
+            $slots->syncAll();
+        }
 
         if ($dryRun) {
             $this->components->twoColumnDetail('l4:sync — SIMULATION', 'aucune écriture');

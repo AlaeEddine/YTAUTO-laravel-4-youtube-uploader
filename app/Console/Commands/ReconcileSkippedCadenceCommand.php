@@ -113,7 +113,7 @@ class ReconcileSkippedCadenceCommand extends Command
             // Start from day after current slot or today; be safe.
             for ($d=0; $d<30 && !$found; $d++) {
                 $day = $cursor->copy()->addDays($d);
-                foreach (['08:00','20:00'] as $slot) {
+                foreach (\App\Services\L4\PublishingScheduler::officialSlots() as $slot) {
                     $slotLocal = Carbon::parse($day->format('Y-m-d').' '.$slot, $tz);
                     $slotUtc = $slotLocal->copy()->utc();
                     $taken = $isActiveInSim((int)$u->channel_id, $slotUtc);

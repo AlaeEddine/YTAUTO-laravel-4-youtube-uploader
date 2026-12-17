@@ -117,16 +117,23 @@ class OAuthController extends Controller
         // une chaîne FR ne doit jamais recevoir les vidéos AR, et inversement.
         $client->setAccessToken($tokens);
 
+        $identityData = null;
+        $identityWarning = null;
         try {
             $identityData = $identity->fetch($client);
         } catch (\Throwable $e) {
-            return redirect('/')->with('error', 'Connexion Google réussie, mais impossible de vérifier la chaîne YouTube : '.SecretScrubber::clean($e->getMessage(), 300).' Aucun token n\'a été enregistré.');
+            $msg = $e->getMessage();
+            $isQuota = str_contains($msg, 'quotaExceeded') || str_contains($msg, 'exceeded your') || str_contains($msg, 'dailyLimitExceeded') || str_contains($msg, 'rateLimitExceeded') || str_contains($msg, 'userRateLimitExceeded');
+            if (! $isQuota) {
+                return redirect('/')->with('error', 'Connexion Google réussie, mais impossible de vérifier la chaîne YouTube : '.SecretScrubber::clean($msg, 300).' Aucun token n\'a été enregistré.');
+            }
+            $identityWarning = 'Identité YouTube non vérifiée (quota API dépassé lors de channels.list). Tokens enregistrés; vérification identité à refaire après reset quota.';
         }
 
         $expected = $identity->normalizeHandle((string) ($channel->handle ?: config("youtube.expected_handles.{$channel->code}", '')));
-        $actual = $identity->normalizeHandle((string) $identityData['handle']);
+        $actual = $identityData ? $identity->normalizeHandle((string) ($identityData['handle'] ?? '')) : '';
 
-        if ($expected !== '' && $actual !== $expected) {
+        if ($identityData && $expected !== '' && $actual !== $expected) {
             return redirect('/')->with('error', sprintf(
                 'Mauvais compte Google : la chaîne autorisée est %s (« %s »), alors que la chaîne %s doit être %s. Aucun token n\'a été enregistré — relancez la connexion avec le compte propriétaire de %s.',
                 $actual !== '' ? $actual : 'sans @handle',
@@ -137,10 +144,12 @@ class OAuthController extends Controller
             ));
         }
 
-        $alreadyLinked = Channel::query()
-            ->where('youtube_channel_id', $identityData['id'])
-            ->where('id', '!=', $channel->id)
-            ->exists();
+        $alreadyLinked = $identityData
+            ? Channel::query()
+                ->where('youtube_channel_id', $identityData['id'])
+                ->where('id', '!=', $channel->id)
+                ->exists()
+            : false;
 
         if ($alreadyLinked) {
             return redirect('/')->with('error', 'Cette chaîne YouTube est déjà reliée à l\'autre chaîne L4. Utilisez deux comptes Google distincts (un par chaîne).');
@@ -158,9 +167,11 @@ class OAuthController extends Controller
 
         $channel->token_expires_at = now()->addSeconds((int) ($tokens['expires_in'] ?? 3600));
         $channel->last_token_refresh_at = now();
-        $channel->youtube_channel_id = $identityData['id'];
-        $channel->handle = $actual !== '' ? $actual : $channel->handle;
-        $channel->uploads_playlist_id = $identityData['uploads_playlist_id'] ?: $channel->uploads_playlist_id;
+        if ($identityData) {
+            $channel->youtube_channel_id = $identityData['id'];
+            $channel->handle = $actual !== '' ? $actual : $channel->handle;
+            $channel->uploads_playlist_id = $identityData['uploads_playlist_id'] ?: $channel->uploads_playlist_id;
+        }
         $channel->save();
 
         $dispatched = $uploads->dispatchPendingForChannel($channel);
@@ -185,13 +196,20 @@ class OAuthController extends Controller
             }
         }
 
-        $status = "Chaîne {$channel->code} connectée à YouTube ({$identityData['handle']} — {$identityData['title']}) — {$dispatched} upload(s) en attente relancé(s), {$retried} enrichissement(s) repris immédiatement.";
+        $identityLabel = $identityData
+            ? ($identityData['handle'] ?: $identityData['title'] ?: 'identité vérifiée')
+            : 'identité non vérifiée (quota)';
+        $status = "Chaîne {$channel->code} connectée à YouTube ({$identityLabel}) — {$dispatched} upload(s) en attente relancé(s), {$retried} enrichissement(s) repris immédiatement.";
+
+        if ($identityWarning) {
+            $status .= ' '.$identityWarning;
+        }
 
         if (! $gotRefreshToken) {
             $status .= ' Attention : Google n\'a pas renvoyé de refresh token (un refresh token a déjà été émis pour ce compte). Si nécessaire, révoquez l\'accès sur https://myaccount.google.com/permissions puis relancez php artisan l4:auth '.$channel->code.'.';
         }
 
-        return redirect('/')->with('status', $status);
+        return redirect('/')->with($identityWarning ? 'warning' : 'status', $status);
     }
 
     private function findChannel(string $code): Channel

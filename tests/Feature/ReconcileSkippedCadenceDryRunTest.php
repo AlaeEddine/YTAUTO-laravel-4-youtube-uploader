@@ -102,7 +102,7 @@ final class ReconcileSkippedCadenceDryRunTest extends TestCase
             $this->assertNotNull($entry['proposed_publish_at_utc'], json_encode($entry));
             $local = Carbon::parse($entry['proposed_publish_at_local'], 'Africa/Casablanca');
             $utc = Carbon::parse($entry['proposed_publish_at_utc'], 'UTC');
-            $this->assertContains($local->format('H:i'), ['08:00','20:00']);
+            $this->assertContains($local->format('H:i'), \App\Services\L4\PublishingScheduler::officialSlots());
             $this->assertSame($local->copy()->utc()->toDateTimeString(), $utc->toDateTimeString());
             foreach ($entry['capacity'] as $cap) {
                 $this->assertLessThan(2, $cap['channel_active']);

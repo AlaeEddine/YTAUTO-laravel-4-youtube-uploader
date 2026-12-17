@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Services\L4\Selection\OfferSelector;
+use App\Services\L4\UploadSlotSynchronizer;
 use Illuminate\Console\Command;
 use Illuminate\Support\Carbon;
 
@@ -18,16 +19,24 @@ class SelectOffersCommand extends Command
     protected $signature = 'l4:select
         {--date= : Jour à sélectionner (Y-m-d, défaut : aujourd\'hui à Casablanca)}
         {--channel= : Limiter à une chaîne (fr|ar)}
-        {--slot= : Limiter à un slot (1=08:00, 2=20:00 Africa/Casablanca)}
+        {--slot= : Limiter à un slot (1=10:00, 2=22:00 Africa/Casablanca)}
         {--force : Remplacer la sélection du jour}
         {--dry-run : Afficher le classement sans rien enregistrer}
         {--top=10 : Nombre de candidats affichés en simulation}';
 
     protected $description = 'Sélectionne l\'offre du jour par chaîne pour maximiser les vues';
 
-    public function handle(OfferSelector $selector): int
+    public function handle(OfferSelector $selector, UploadSlotSynchronizer $slots): int
     {
         $timezone = (string) config('selection.timezone', 'Africa/Casablanca');
+
+        // Auto-guérison : si l4_upload_slots a été vidée (restauration de la
+        // base partagée), on la reconstruit AVANT de choisir les slots, sinon
+        // la sélection retombe sur des heures codées en dur et L4 ne peut
+        // plus programmer la publication.
+        if (! $this->option('dry-run')) {
+            $slots->syncAll();
+        }
 
         try {
             $date = $this->option('date')

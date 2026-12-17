@@ -26,8 +26,25 @@ class PublishingScheduler
     /** Fuseau officiel de la cadence. */
     public const CADENCE_TIMEZONE = 'Africa/Casablanca';
 
-    /** Créneaux officiels, dans l'ordre. */
-    public const OFFICIAL_SLOTS = ['08:00', '20:00'];
+    /** Créneaux officiels, dans l'ordre (source : config youtube.scheduling.slots). */
+    public const OFFICIAL_SLOTS = ['10:00', '22:00'];
+
+    /** @return list<string> */
+    public static function officialSlots(): array
+    {
+        $configured = config('youtube.scheduling.slots', self::OFFICIAL_SLOTS);
+        $slots = [];
+
+        foreach ((array) $configured as $value) {
+            $value = trim((string) $value);
+
+            if (preg_match('/^\d{1,2}:\d{2}(:\d{2})?$/', $value) === 1) {
+                $slots[] = substr($value, 0, 5);
+            }
+        }
+
+        return $slots !== [] ? array_values(array_unique($slots)) : self::OFFICIAL_SLOTS;
+    }
 
     /**
      * Politique de publication d'un upload.

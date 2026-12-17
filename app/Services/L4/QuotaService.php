@@ -96,7 +96,7 @@ class QuotaService
 
         if ($usage->exists && $usage->uploads_count >= $uploadLimit) {
             return [false, sprintf(
-                'Quota API YouTube (bucket videos.insert) atteint pour le projet %s : %d/%d uploads enregistrés aujourd\'hui (reset minuit Pacific Time). Ce n\'est pas la cadence interne 08:00/20:00. L\'upload reste enregistré (statut « ignoré ») : relancez-le après reset quota via « Réessayer » ou php artisan l4:retry.',
+                'Quota API YouTube (bucket videos.insert) atteint pour le projet %s : %d/%d uploads enregistrés aujourd\'hui (reset minuit Pacific Time). Ce n\'est pas la cadence interne 10:00/22:00. L\'upload reste enregistré (statut « ignoré ») : relancez-le après reset quota via « Réessayer » ou php artisan l4:retry.',
                 $googleProject, $usage->uploads_count, $uploadLimit
             )];
         }

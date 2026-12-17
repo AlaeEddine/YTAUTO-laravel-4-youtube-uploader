@@ -167,7 +167,7 @@ final class PublishingSchedulerTest extends TestCase
 
     public function test_creneaux_par_defaut_deux_fois_par_jour_et_par_chaine(): void
     {
-        $expected = ['08:00:00', '20:00:00'];
+        $expected = ['10:00:00', '22:00:00'];
 
         foreach (['fr', 'ar'] as $code) {
             $channelId = $this->channel($code)->id;
@@ -197,10 +197,11 @@ final class PublishingSchedulerTest extends TestCase
 
         $slot = app(PublishingScheduler::class)->nextSlot($channel);
 
-        // 10:00 Casablanca : 08:00 est passé, 20:00 est libre (19:00 UTC).
-        $this->assertSame('2026-11-18 19:00:00', $slot?->format('Y-m-d H:i:s'));
+        // 10:00 pile : le créneau 10:00 est échu (borne stricte), 22:00 est
+        // libre (21:00 UTC).
+        $this->assertSame('2026-11-18 21:00:00', $slot?->format('Y-m-d H:i:s'));
 
-        foreach (['08:00', '20:00'] as $i => $time) {
+        foreach (['10:00', '22:00'] as $i => $time) {
             Upload::create([
                 'channel_id' => $channel->id,
                 'narration_job_id' => 800 + $i,
@@ -214,25 +215,26 @@ final class PublishingSchedulerTest extends TestCase
 
         $slot = app(PublishingScheduler::class)->nextSlot($channel);
 
-        // Jeudi 08:00 Casablanca = 07:00 UTC.
-        $this->assertSame('2026-11-19 07:00:00', $slot?->format('Y-m-d H:i:s'));
+        // Jeudi 10:00 Casablanca = 09:00 UTC.
+        $this->assertSame('2026-11-19 09:00:00', $slot?->format('Y-m-d H:i:s'));
     }
 
     public function test_creneau_deja_passe_est_saute(): void
     {
         $channel = $this->channel();
 
-        // Il est 10:00 : 08:00 est échu, le prochain est 20:00 (19:00 UTC).
+        // Il est 10:00 : le créneau 10:00 est échu, le prochain est 22:00
+        // (21:00 UTC).
         $slot = app(PublishingScheduler::class)->nextSlot($channel);
 
-        $this->assertSame('2026-11-18 19:00:00', $slot?->format('Y-m-d H:i:s'));
+        $this->assertSame('2026-11-18 21:00:00', $slot?->format('Y-m-d H:i:s'));
     }
 
     public function test_exclude_upload_id_ne_se_compte_pas_lui_meme(): void
     {
         $channel = $this->channel();
 
-        $times = ['08:00', '20:00'];
+        $times = ['10:00', '22:00'];
 
         foreach ($times as $i => $time) {
             Upload::create([
@@ -248,18 +250,18 @@ final class PublishingSchedulerTest extends TestCase
 
         $scheduler = app(PublishingScheduler::class);
 
-        // Jour complet : le 3e part le lendemain à 08:00 (07:00 UTC).
+        // Jour complet : le 3e part le lendemain à 10:00 (09:00 UTC).
         $this->assertSame(
-            '2026-11-19 07:00:00',
+            '2026-11-19 09:00:00',
             $scheduler->nextSlot($channel)?->format('Y-m-d H:i:s')
         );
 
-        // L'upload exclu est celui de 20:00 : le jour n'est plus complet et
-        // le prochain créneau redevient 20:00 (19:00 UTC), pas le lendemain.
+        // L'upload exclu est celui de 22:00 : le jour n'est plus complet et
+        // le prochain créneau redevient 22:00 (21:00 UTC), pas le lendemain.
         $excluded = Upload::query()->where('narration_job_id', 701)->firstOrFail();
 
         $this->assertSame(
-            '2026-11-18 19:00:00', // 20:00 Casablanca
+            '2026-11-18 21:00:00', // 22:00 Casablanca
             $scheduler->nextSlot($channel, null, (int) $excluded->id)?->format('Y-m-d H:i:s')
         );
     }
@@ -269,7 +271,7 @@ final class PublishingSchedulerTest extends TestCase
         $fr = $this->channel('fr');
         $ar = $this->channel('ar');
 
-        foreach (['08:00', '20:00'] as $i => $time) {
+        foreach (['10:00', '22:00'] as $i => $time) {
             Upload::create([
                 'channel_id' => $fr->id,
                 'narration_job_id' => 900 + $i,
@@ -292,7 +294,7 @@ final class PublishingSchedulerTest extends TestCase
 
         $slot = app(PublishingScheduler::class)->nextSlot($fr);
 
-        $this->assertSame('2026-11-19 07:00:00', $slot?->format('Y-m-d H:i:s'));
+        $this->assertSame('2026-11-19 09:00:00', $slot?->format('Y-m-d H:i:s'));
     }
 
     public function test_slot_collision_is_not_reused_on_same_channel(): void

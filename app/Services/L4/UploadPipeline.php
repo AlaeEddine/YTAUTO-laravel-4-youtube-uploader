@@ -108,7 +108,7 @@ class UploadPipeline
             $upload->last_error = $quotaReason;
 
             if ($beforeReset) {
-                // Créneau planifié avant reset PT (ex: 08:00 Casa hiver = 23:00 PT veille):
+                // Créneau planifié avant reset PT (ex: 10:00 Casa hiver = 01:00 PT):
                 // ne pas perdre l'upload; le garder pending pour re-dispatch après reset.
                 $upload->status = Upload::STATUS_PENDING;
                 $upload->meta = array_merge((array) $upload->meta, [

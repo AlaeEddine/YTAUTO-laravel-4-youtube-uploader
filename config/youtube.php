@@ -208,7 +208,14 @@ return [
     'scheduling' => [
         'enabled' => env('L4_SCHEDULING_ENABLED', true),
         'max_days_ahead' => 30,
-        // Deux vidéos publiées par chaîne et par jour (08:00 et 20:00
+        // Fuseau de référence de la cadence (les radios ont leur propre fuseau).
+        'timezone' => env('L4_SCHEDULING_TIMEZONE', 'Africa/Casablanca'),
+        // Créneaux officiels : 10:00 et 22:00 Africa/Casablanca, 7j/7.
+        // C'est la SEULE source de vérité : UploadSlotSynchronizer recrée ces
+        // lignes dans l4_upload_slots (auto-guérison si la table est vidée),
+        // PublishingScheduler et OfferSelector lisent ce tableau.
+        'slots' => ['10:00', '22:00'],
+        // Deux vidéos publiées par chaîne et par jour (10:00 et 22:00
         // Casablanca), soit 4 vidéos/jour au total (2 FR + 2 AR). Le rendu
         // L3 est monothread : au-delà, le retard s'accumule indéfiniment.
         // Le quota Google/YouTube reste par projet (bucket API séparé).

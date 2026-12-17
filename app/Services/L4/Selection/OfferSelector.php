@@ -5,6 +5,7 @@ namespace App\Services\L4\Selection;
 use App\Models\Channel;
 use App\Models\DailySelection;
 use App\Models\Upload;
+use App\Services\L4\PublishingScheduler;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -192,7 +193,14 @@ class OfferSelector
             ->values();
 
         if ($slots->isEmpty()) {
-            $slots = collect(['08:00', '20:00']);
+            // Repli configuré (jamais d'heure codée en dur) : si la table des
+            // créneaux a été vidée, la sélection reste alignée sur 10:00/22:00.
+            $slots = collect((array) config('youtube.scheduling.slots', PublishingScheduler::OFFICIAL_SLOTS))
+                ->map(fn ($t) => substr((string) $t, 0, 5))
+                ->filter(fn (string $t): bool => preg_match('/^\d{2}:\d{2}$/', $t) === 1)
+                ->unique()
+                ->sort()
+                ->values();
         }
 
         $result = [];
